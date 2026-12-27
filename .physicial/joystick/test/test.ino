@@ -78,7 +78,7 @@ const int JOY_BTN_PIN = 42;  // 按下接 GND (內建上拉)
 const int SERVO_PWM_FREQ = 50;   // 週期 20000 µs
 const int SERVO_PWM_RES = 14;
 const uint32_t CONFIG_MAGIC = 0x4A4F5901;   // Config 結構改了就要換，舊的存檔才不會被讀錯
-const float MIN_TENSION = 0.12f;  // 每條線至少承受鯨魚重量的 12%，不然會鬆
+const float DEFAULT_MIN_TENSION = 0.12f;  // 每條線至少承受鯨魚重量的 12%，不然會鬆 (可用 tmin 改)
 const float MAX_TENSION = 2.5f;   // 每條線最多承受鯨魚重量的 2.5 倍
 const float MIN_SPOOL_CMS = 0.05f;  // 比這慢就當作停止
 const unsigned long CTRL_MS = 20;
@@ -121,6 +121,7 @@ class DualOut : public Print {
 DualOut out;
 Preferences prefs;
 Config cfg = DEFAULT_CONFIG;
+float minTension = DEFAULT_MIN_TENSION;   // 另外存在 flash 的 "tmin"，不放進 Config (舊的存檔才讀得到)
 
 // ---------- 狀態 ----------
 Mode mode = MODE_IDLE;
@@ -200,7 +201,7 @@ bool isSafe(float x, float z) {
   if (x < cfg.boxXMin || x > cfg.boxXMax || z < cfg.boxZMin || z > cfg.boxZMax) return false;
   float tL, tR;
   if (!tensions(x, z, tL, tR)) return false;
-  return tL >= MIN_TENSION && tR >= MIN_TENSION && tL <= MAX_TENSION && tR <= MAX_TENSION;
+  return tL >= minTension && tR >= minTension && tL <= MAX_TENSION && tR <= MAX_TENSION;
 }
 
 // 離安全區多遠 (0 = 在安全區內)：超出方框的 cm，加上張力不足 / 過大的量 (換算成 cm 等級)
@@ -209,9 +210,37 @@ float violation(float x, float z) {
             max(0.0f, z - cfg.boxZMax);
   float tL, tR;
   if (!tensions(x, z, tL, tR)) return 1e6f;
-  v += 50.0f * (max(0.0f, MIN_TENSION - tL) + max(0.0f, MIN_TENSION - tR) + max(0.0f, tL - MAX_TENSION) +
+  v += 50.0f * (max(0.0f, minTension - tL) + max(0.0f, minTension - tR) + max(0.0f, tL - MAX_TENSION) +
                 max(0.0f, tR - MAX_TENSION));
   return v;
+}
+
+// 為什麼 (x,z) 不在安全區 (給訊息用)
+void whyUnsafe(float x, float z, char *buf, size_t n) {
+  float tL = 0, tR = 0;
+  bool ok = tensions(x, z, tL, tR);
+  if (x < cfg.boxXMin || x > cfg.boxXMax) {
+    snprintf(buf, n, "x %.1f 超出方框 %.1f~%.1f", x, cfg.boxXMin, cfg.boxXMax);
+  } else if (z < cfg.boxZMin || z > cfg.boxZMax) {
+    snprintf(buf, n, "z %.1f 超出方框 %.1f~%.1f", z, cfg.boxZMin, cfg.boxZMax);
+  } else if (!ok) {
+    snprintf(buf, n, "幾何上算不出張力");
+  } else if (tL < minTension) {
+    snprintf(buf, n, "左線張力 %.3f < %.3f，太靠近右馬達正下方，左線會鬆", tL, minTension);
+  } else if (tR < minTension) {
+    snprintf(buf, n, "右線張力 %.3f < %.3f，太靠近左馬達正下方，右線會鬆", tR, minTension);
+  } else if (tL > MAX_TENSION || tR > MAX_TENSION) {
+    snprintf(buf, n, "張力 左 %.2f 右 %.2f > %.1f，太靠近上緣，線拉太緊", tL, tR, MAX_TENSION);
+  } else {
+    snprintf(buf, n, "在安全區內");
+  }
+}
+
+// 從目前位置往 (ux,uz) 方向直線走，最多走幾 cm 還在安全區內
+float maxReach(float ux, float uz) {
+  float d = 0.0f;
+  while (d < 100.0f && isSafe(posX + ux * (d + 0.05f), posZ + uz * (d + 0.05f))) d += 0.05f;
+  return d;
 }
 
 // 從 (cx,cz) 走到 (nx,nz) 可不可以。
@@ -389,9 +418,14 @@ void readJoystick(float &u, float &v) {
     return;
   }
   // 推到底 (含斜推超過 1) 時長度 = 1；死區外線性放大
-  float k = (min(mag, 1.0f) - cfg.joyDeadzone) / (1.0f - cfg.joyDeadzone) / mag;
-  u *= k;
-  v *= k;
+  float outMag = (min(mag, 1.0f) - cfg.joyDeadzone) / (1.0f - cfg.joyDeadzone);
+  if (outMag < 0.03f) {   // 剛好停在死區邊緣的小晃動當作沒推，不然放開搖桿也會偷轉
+    u = 0.0f;
+    v = 0.0f;
+    return;
+  }
+  u *= outMag / mag;
+  v *= outMag / mag;
 }
 
 // 搖桿 → 這一步。沒有副作用 (停止時也拿來試算)
@@ -426,7 +460,7 @@ void printHelp() {
   out.println(" range <l|r> <us>     最高速對應的脈寬偏移 (預設 500)");
   out.println(" vmax <cm/s>  dz <0~0.5>  inv <u|v>  cal   搖桿：最高速度 / 死區 / 反向 / 重新校正中心");
   out.println(" spool <cm> 捲線輪半徑   span <cm> 綁點距離   dist <cm> 馬達距離");
-  out.println(" box <xmin> <xmax> <zmin> <zmax>   安全區方框");
+  out.println(" box <xmin> <xmax> <zmin> <zmax>   安全區方框      tmin <0.03~0.5>  每條線最少承受的重量比例");
   out.println(" j  狀態列開關   show  全部參數   save  存到 flash   defaults  回到預設   h  說明");
 }
 
@@ -443,12 +477,14 @@ void printConfig() {
   out.printf("搖桿：最高 %.1f cm/s、死區 %.2f、u %s、v %s、中心 u=%d v=%d%s\n", cfg.vmaxCms, cfg.joyDeadzone,
              cfg.invU ? "反向" : "正常", cfg.invV ? "反向" : "正常", joyCenterU, joyCenterV,
              joyCalOk ? "" : " (不合理，不能 go)");
-  out.printf("安全區：x %.1f~%.1f、z %.1f~%.1f cm，張力 %.2f~%.2f 倍重量\n", cfg.boxXMin, cfg.boxXMax,
-             cfg.boxZMin, cfg.boxZMax, MIN_TENSION, MAX_TENSION);
+  out.printf("安全區：x %.1f~%.1f、z %.1f~%.1f cm，張力 %.2f~%.2f 倍重量 (tmin 可改下限)\n", cfg.boxXMin,
+             cfg.boxXMax, cfg.boxZMin, cfg.boxZMax, minTension, MAX_TENSION);
   float tL = 0, tR = 0;
   bool ok = tensions(posX, posZ, tL, tR);
   out.printf("位置 (%.1f, %.1f) cm、線長 左 %.1f 右 %.1f cm、張力 左 %.2f 右 %.2f%s\n", posX, posZ, lenL, lenR,
              ok ? tL : 0.0f, ok ? tR : 0.0f, isSafe(posX, posZ) ? "" : "  ! 不在安全區，只能往中心移動");
+  out.printf("從目前位置直線最多能走：右 %.1f、左 %.1f、下 %.1f、上 %.1f cm\n", maxReach(1, 0), maxReach(-1, 0),
+             maxReach(0, 1), maxReach(0, -1));
 }
 
 void printJoyStatus(bool dry, float u, float v, const Plan &p) {
@@ -505,7 +541,9 @@ void tickJog() {
   float nR = lenR + (jogMotor == 1 ? v * CTRL_S : 0.0f);
   float x, z;
   if (!forwardKin(nL, nR, x, z) || !stepAllowed(posX, posZ, x, z)) {
-    out.println("! 再走會離開安全區 (或線會鬆)，jog 停在這裡");
+    char why[112] = "線長在幾何上做不到";
+    if (forwardKin(nL, nR, x, z)) whyUnsafe(x, z, why, sizeof why);
+    out.printf("! 再走會離開安全區 (%s)，jog 停在這裡\n", why);
     endJog("提早結束");
     return;
   }
@@ -530,7 +568,10 @@ void tickLine() {
   float nx = step >= d ? lineTX : posX + dx / d * step;
   float nz = step >= d ? lineTZ : posZ + dz / d * step;
   if (!stepAllowed(posX, posZ, nx, nz)) {
-    endLine("! line 中途碰到安全區邊界，停止");
+    char why[112], msg[176];
+    whyUnsafe(nx, nz, why, sizeof why);
+    snprintf(msg, sizeof msg, "! line 中途碰到安全區邊界 (%s)，停止", why);
+    endLine(msg);
     return;
   }
   Plan p{};
@@ -579,7 +620,11 @@ void cmdPos(float x, float z) {
   bool ok = tensions(posX, posZ, tL, tR);
   out.printf("位置 (%.1f, %.1f) cm、線長 左 %.2f 右 %.2f cm、張力 左 %.2f 右 %.2f\n", posX, posZ, lenL, lenR,
              ok ? tL : 0.0f, ok ? tR : 0.0f);
-  if (!isSafe(posX, posZ)) out.println("! 不在安全區：只能往安全區中心移動。可以用 box 調整方框");
+  if (!isSafe(posX, posZ)) {
+    char why[112];
+    whyUnsafe(posX, posZ, why, sizeof why);
+    out.printf("! 不在安全區 (%s)：只能往安全區裡面走\n", why);
+  }
 }
 
 void cmdJog(int i, float cm, float speed) {
@@ -595,8 +640,14 @@ void cmdJog(int i, float cm, float speed) {
   float nL = lenL + (i == 0 ? cm : 0.0f);
   float nR = lenR + (i == 1 ? cm : 0.0f);
   float x, z;
-  if (!forwardKin(nL, nR, x, z) || !isSafe(x, z)) {
-    out.printf("? 這樣 jog 完鯨魚會離開安全區 (或線會鬆)，換小一點或反方向\n");
+  if (!forwardKin(nL, nR, x, z)) {
+    out.println("? 這樣 jog 完線長在幾何上做不到，換小一點或反方向");
+    return;
+  }
+  if (!isSafe(x, z)) {
+    char why[112];
+    whyUnsafe(x, z, why, sizeof why);
+    out.printf("? jog 完鯨魚會在 (%.1f, %.1f)，不在安全區：%s。換小一點或反方向\n", x, z, why);
     return;
   }
   jogMotor = i;
@@ -660,7 +711,11 @@ void cmdLine(float dx, float dz, float speed) {
   for (int k = 1; k <= 20; k++) {
     float x = posX + dx * k / 20.0f, z = posZ + dz * k / 20.0f;
     if (!isSafe(x, z)) {
-      out.printf("? 路上的 (%.1f, %.1f) 不在安全區，換短一點或別的方向\n", x, z);
+      char why[112];
+      whyUnsafe(x, z, why, sizeof why);
+      float len = sqrtf(dx * dx + dz * dz);
+      out.printf("? 走到 (%.1f, %.1f) 會離開安全區：%s。這個方向最多走 %.1f cm\n", x, z, why,
+                 maxReach(dx / len, dz / len));
       return;
     }
   }
@@ -807,17 +862,22 @@ void handleLine(char *s) {
     cfg.boxZMax = e;
     out.printf("安全區 x %.1f~%.1f、z %.1f~%.1f cm%s\n", a, b, d, e,
                isSafe(posX, posZ) ? "" : "  ! 目前位置不在裡面");
+  } else if (!strcmp(c, "tmin") && n == 2 && numArg(tok[1], a) && a >= 0.03f && a <= 0.5f) {
+    minTension = a;
+    out.printf("每條線至少承受鯨魚重量的 %.2f 倍。目前位置%s\n", a, isSafe(posX, posZ) ? "在安全區內" : "不在安全區內");
   } else if (!strcmp(c, "j")) {
     statusOn = !statusOn;
     out.printf("狀態列 %s\n", statusOn ? "開" : "關");
   } else if (!strcmp(c, "save")) {
     prefs.begin("joytune", false);
     size_t w = prefs.putBytes("cfg", &cfg, sizeof(cfg));
+    prefs.putFloat("tmin", minTension);
     prefs.end();
     out.println(w == sizeof(cfg) ? "已存到 flash，重開機會自動載入" : "! 存檔失敗");
   } else if (!strcmp(c, "defaults")) {
     if (!needIdle()) return;
     cfg = DEFAULT_CONFIG;
+    minTension = DEFAULT_MIN_TENSION;
     geometryChanged();
     holdStill();
     out.println("回到預設參數 (還沒存；要保留請 save)");
@@ -899,7 +959,9 @@ void setup() {
   Config saved;
   prefs.begin("joytune", false);
   size_t got = prefs.getBytes("cfg", &saved, sizeof(saved));
+  float savedTmin = prefs.getFloat("tmin", DEFAULT_MIN_TENSION);
   prefs.end();
+  if (savedTmin >= 0.03f && savedTmin <= 0.5f) minTension = savedTmin;
   if (got == sizeof(saved) && saved.magic == CONFIG_MAGIC) {
     cfg = saved;
     out.println("已載入上次 save 的參數");
