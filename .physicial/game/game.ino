@@ -25,17 +25,20 @@
 //   搖桿 u / v / 按鈕        GPIO 1 / 2 / 42       (u、v 要接 ADC1 的腳，1~10 都可以)
 //   LED 1~8                 GPIO 7 16 17 18 8 9 10 11
 //   磁簧管 1~8 (預留)        GPIO 12 13 14 3 41 40 39 38   (磁簧管一端接腳位、一端接 GND)
-//   計數器 計數 / 歸零        GPIO 21 / 47
+//   OLED 計分 (I2C) SDA / SCK GPIO 21 / 47       (OLED 的 VCC 接 3V3)
 //   刻意不用：GPIO 4 (Part 1 紓壓球按鈕)、15 (霧化器)、開機腳 0 45 46、
 //            19 20 (USB)、43 44 (UART 序列埠)、35~37 (PSRAM)、48 (板上 RGB 燈)
 //   GPIO 3 也是開機腳，但只有燒過特定 eFuse 才有作用，當磁簧管輸入是安全的
 //
-// 計數器：假設是「收到一個脈衝就 +1、歸零腳收到脈衝就變 000」的三位數計數模組。
-//   如果其實是要自己驅動的七段顯示器 (例如 TM1637)，計數器那段要改寫。
+// OLED：128x64、I2C (4 pin：GND VCC SCK SDA)，需要 U8g2 函式庫 (arduino-cli lib install U8g2)。
+//   0.96 吋多半是 SSD1306，1.3 吋多半是 SH1106：畫面往旁邊偏 2 格、或邊上有一條雜點，
+//   就是晶片選錯，把下面的 OLED_SH1106 改成 1。找不到 OLED 時遊戲照跑，分數只印在序列埠。
 //
 // 馬達轉速還沒實測，先沿用 Part 1 的規格 (60 RPM、捲線輪直徑 36 mm、1500 ± 500 µs 線性)，之後再微調。
 
 #include <Arduino.h>
+#include <U8g2lib.h>
+#include <Wire.h>
 #include <esp_random.h>
 #include <math.h>
 
@@ -66,8 +69,8 @@ const int NUM_LEDS = 8;
 const int LED_PINS[NUM_LEDS] = {7, 16, 17, 18, 8, 9, 10, 11};
 const int REED_PINS[NUM_LEDS] = {12, 13, 14, 3, 41, 40, 39, 38};
 
-const int COUNTER_COUNT_PIN = 21;
-const int COUNTER_RESET_PIN = 47;
+const int OLED_SDA_PIN = 21;
+const int OLED_SCL_PIN = 47;   // 模組上標 SCK 或 SCL
 
 // LED 是 active-low：腳位 LOW = 亮 (LED 正極接 3V3、經電阻接到腳位)。接法相反就把 LOW 改成 HIGH
 const int LED_ON_LEVEL = LOW;
@@ -77,10 +80,10 @@ const int LED_OFF_LEVEL = (LED_ON_LEVEL == LOW) ? HIGH : LOW;
 const bool USE_REED_SWITCHES = false;   // 磁簧管裝好後改成 true
 const int REED_ACTIVE_LEVEL = LOW;
 
-// 計數器輸入腳在什麼電位算「一個脈衝」
-const int COUNTER_ACTIVE_LEVEL = HIGH;
-const int COUNTER_IDLE_LEVEL = (COUNTER_ACTIVE_LEVEL == HIGH) ? LOW : HIGH;
-const unsigned long COUNTER_PULSE_MS = 30;   // 脈衝寬度，脈衝之間也間隔這麼久
+// OLED
+#define OLED_SH1106 0                        // 0 = SSD1306 (0.96 吋常見)，1 = SH1106 (1.3 吋常見)
+const uint32_t OLED_I2C_HZ = 400000;
+const uint8_t OLED_I2C_ADDRS[] = {0x3C, 0x3D};   // 模組背面的位址跳線決定是哪一個，兩個都會試
 
 // ==========================================
 // 2. 機構幾何 (單位 cm)
@@ -185,11 +188,16 @@ int joyCenterV = 2048;
 Debounced joyBtn;
 Debounced reeds[NUM_LEDS];
 
-// 計數器脈衝 (非阻塞)
-int counterPending = 0;
-bool counterCountActive = false;
-bool counterResetActive = false;
-unsigned long counterPhaseStart = 0;
+// OLED：畫面先畫在記憶體裡，每次 loop 只送一列 (128x8 點，約 3 ms)，
+// 不會一次卡住 25 ms 讓馬達控制延遲
+#if OLED_SH1106
+U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL_PIN, OLED_SDA_PIN);
+#else
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL_PIN, OLED_SDA_PIN);
+#endif
+bool oledOk = false;
+bool oledDirty = false;   // 分數或亮的燈變了，要重畫
+int oledNextRow = 0;      // 下一列要送的 tile row；= 列數 表示送完了
 
 unsigned long lastCtrlMs = 0;
 unsigned long lastStatusMs = 0;
@@ -431,44 +439,75 @@ bool updateDebounced(Debounced &d, unsigned long now) {
 }
 
 // ==========================================
-// 10. 計數器與分數
+// 10. OLED 與分數
 // ==========================================
-void serviceCounter(unsigned long now) {
-  if (counterResetActive) {
-    if (now - counterPhaseStart >= COUNTER_PULSE_MS) {
-      digitalWrite(COUNTER_RESET_PIN, COUNTER_IDLE_LEVEL);
-      counterResetActive = false;
-      counterPhaseStart = now;   // 歸零後也間隔一個脈衝寬度才送計數
+void setupOled() {
+  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN, OLED_I2C_HZ);
+  uint8_t addr = 0;
+  for (uint8_t a : OLED_I2C_ADDRS) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      addr = a;
+      break;
     }
+  }
+  if (addr == 0) {
+    out.printf("找不到 OLED (I2C 0x3C / 0x3D)：檢查 SDA→GPIO%d、SCK→GPIO%d、VCC→3V3、GND。分數只印在序列埠\n",
+               OLED_SDA_PIN, OLED_SCL_PIN);
     return;
   }
-  if (counterCountActive) {
-    if (now - counterPhaseStart >= COUNTER_PULSE_MS) {
-      digitalWrite(COUNTER_COUNT_PIN, COUNTER_IDLE_LEVEL);
-      counterCountActive = false;
-      counterPhaseStart = now;
-    }
-  } else if (counterPending > 0 && now - counterPhaseStart >= COUNTER_PULSE_MS) {
-    digitalWrite(COUNTER_COUNT_PIN, COUNTER_ACTIVE_LEVEL);
-    counterCountActive = true;
-    counterPhaseStart = now;
-    counterPending--;
+  oled.setI2CAddress(addr << 1);   // U8g2 要的是 8-bit 位址
+  oled.setBusClock(OLED_I2C_HZ);
+  oled.begin();                    // 會清空螢幕 (setup 裡卡一下沒關係)
+  oledOk = true;
+  oledDirty = true;
+  out.printf("OLED 在 I2C 0x%02X (%s)\n", addr, OLED_SH1106 ? "SH1106" : "SSD1306");
+}
+
+// 在記憶體裡畫好整個畫面：左上 SCORE、右上目前亮的燈、中間大大的三位數分數
+void drawOled() {
+  char buf[32];
+  oled.clearBuffer();
+
+  oled.setFont(u8g2_font_6x10_tr);
+  oled.drawStr(0, 10, "SCORE");
+  if (litLed[0] < 0 && litLed[1] < 0) {
+    snprintf(buf, sizeof(buf), "NO LED");
+  } else if (litLed[0] < 0 || litLed[1] < 0) {
+    snprintf(buf, sizeof(buf), "LED %d", (litLed[0] >= 0 ? litLed[0] : litLed[1]) + 1);
+  } else {
+    snprintf(buf, sizeof(buf), "LED %d %d", litLed[0] + 1, litLed[1] + 1);
+  }
+  oled.drawStr(oled.getDisplayWidth() - oled.getStrWidth(buf), 10, buf);
+
+  oled.setFont(u8g2_font_logisoso42_tn);
+  snprintf(buf, sizeof(buf), "%03d", score);
+  oled.drawStr((oled.getDisplayWidth() - oled.getStrWidth(buf)) / 2, 63, buf);
+
+  oledNextRow = 0;   // 從第一列開始重送
+}
+
+// 每次 loop 呼叫：要重畫就先畫進記憶體，然後一次只送一列到螢幕
+void serviceOled() {
+  if (!oledOk) return;
+  if (oledDirty) {
+    oledDirty = false;
+    drawOled();
+  }
+  if (oledNextRow < oled.getBufferTileHeight()) {
+    oled.updateDisplayArea(0, oledNextRow, oled.getBufferTileWidth(), 1);
+    oledNextRow++;
   }
 }
 
 void resetScore() {
   score = 0;
-  counterPending = 0;
-  digitalWrite(COUNTER_COUNT_PIN, COUNTER_IDLE_LEVEL);
-  counterCountActive = false;
-  digitalWrite(COUNTER_RESET_PIN, COUNTER_ACTIVE_LEVEL);
-  counterResetActive = true;
-  counterPhaseStart = millis();
+  oledDirty = true;
 }
 
 void addPoint() {
-  score = (score + 1) % 1000;   // 三位數計數器到 999 之後會回到 000
-  if (counterPending < 50) counterPending++;
+  score = (score + 1) % 1000;   // 只顯示三位數，999 之後回到 000
+  oledDirty = true;
 }
 
 // ==========================================
@@ -492,6 +531,7 @@ int pickNewLed(int avoidA, int avoidB) {
 
 void lightSlot(int slot, int led) {
   litLed[slot] = led;
+  oledDirty = true;   // OLED 右上角顯示目前亮的燈
   if (led < 0) {
     litArmed[slot] = false;
     return;
@@ -536,10 +576,6 @@ void setup() {
     pinMode(LED_PINS[i], OUTPUT);
     digitalWrite(LED_PINS[i], LED_OFF_LEVEL);
   }
-  pinMode(COUNTER_COUNT_PIN, OUTPUT);
-  digitalWrite(COUNTER_COUNT_PIN, COUNTER_IDLE_LEVEL);
-  pinMode(COUNTER_RESET_PIN, OUTPUT);
-  digitalWrite(COUNTER_RESET_PIN, COUNTER_IDLE_LEVEL);
 
   ledcAttach(SERVO_L_PIN, SERVO_PWM_FREQ, SERVO_PWM_RES);
   ledcAttach(SERVO_R_PIN, SERVO_PWM_FREQ, SERVO_PWM_RES);
@@ -559,6 +595,7 @@ void setup() {
   out.println("鯨魚遊戲 Part 2");
   out.printf("最高移動速度 %.1f cm/s，捲線最高 %.1f cm/s\n", MAX_WHALE_SPEED_CMS, MAX_SPOOL_SPEED_CMS);
   out.println(USE_REED_SWITCHES ? "碰燈判斷：磁簧管" : "碰燈判斷：估算位置 (磁簧管未啟用)");
+  setupOled();
 
   randomSeed(esp_random());
   analogReadResolution(12);
@@ -579,7 +616,7 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  serviceCounter(now);
+  serviceOled();
 
   // 搖桿按鈕：按下 (變 LOW) 就分數歸零
   if (updateDebounced(joyBtn, now) && joyBtn.stable == LOW) {
