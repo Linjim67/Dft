@@ -30,6 +30,7 @@ struct AoStats {
 // ---------- 腳位 ----------
 const int REED_AO_PIN = -1;  // -1 = 不接類比，只測數位
 const int REED_DO_PIN = 38;
+const int RGB_LED_PIN = 48;   // 板上 RGB 燈 (WS2812)，開機時關掉
 const bool HAS_AO = REED_AO_PIN >= 0;
 
 // ---------- 參數 ----------
@@ -257,6 +258,7 @@ static void readSerial() {
 }
 
 void setup() {
+  rgbLedWrite(RGB_LED_PIN, 0, 0, 0);   // 沒控制時 GPIO48 浮空，RGB 燈可能吃到雜訊自己亮；送一次全黑並讓這條線保持 LOW
   pinMode(REED_DO_PIN, INPUT_PULLUP);  // 模組沒接時 DO 讀 HIGH，不會亂跳
   if (HAS_AO) {
     analogReadResolution(12);

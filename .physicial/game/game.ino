@@ -64,6 +64,7 @@ const int SERVO_R_PIN = 6;
 const int JOY_U_PIN = 1;      // ADC1_CH0
 const int JOY_V_PIN = 2;      // ADC1_CH1
 const int JOY_BTN_PIN = 42;   // 按下接 GND (用內建上拉)
+const int RGB_LED_PIN = 48;   // 板上 RGB 燈 (WS2812)，開機時關掉
 
 const int NUM_LEDS = 8;
 const int LED_PINS[NUM_LEDS] = {7, 16, 17, 18, 8, 9, 10, 11};
@@ -571,6 +572,7 @@ void onHit(int slot) {
 // 12. 主程式
 // ==========================================
 void setup() {
+  rgbLedWrite(RGB_LED_PIN, 0, 0, 0);   // 沒控制時 GPIO48 浮空，RGB 燈可能吃到雜訊自己亮；送一次全黑並讓這條線保持 LOW
   // 先把所有輸出設成安全的狀態
   for (int i = 0; i < NUM_LEDS; i++) {
     pinMode(LED_PINS[i], OUTPUT);

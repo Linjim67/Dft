@@ -73,6 +73,7 @@ const int SERVO_PIN[2] = {5, 6};
 const int JOY_U_PIN = 1;     // ADC1_CH0
 const int JOY_V_PIN = 2;     // ADC1_CH1
 const int JOY_BTN_PIN = 42;  // 按下接 GND (內建上拉)
+const int RGB_LED_PIN = 48;   // 板上 RGB 燈 (WS2812)，開機時關掉
 
 // ---------- 固定參數 ----------
 const int SERVO_PWM_FREQ = 50;   // 週期 20000 µs
@@ -941,6 +942,7 @@ void serviceButton() {
 // 主程式
 // ==========================================
 void setup() {
+  rgbLedWrite(RGB_LED_PIN, 0, 0, 0);   // 沒控制時 GPIO48 浮空，RGB 燈可能吃到雜訊自己亮；送一次全黑並讓這條線保持 LOW
   // 開機時完全不送脈衝 (duty 0)，馬達不會動
   ledcAttach(SERVO_PIN[0], SERVO_PWM_FREQ, SERVO_PWM_RES);
   ledcAttach(SERVO_PIN[1], SERVO_PWM_FREQ, SERVO_PWM_RES);
