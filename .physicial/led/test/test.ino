@@ -7,14 +7,13 @@
 //   接成「GPIO → 電阻 → LED → GND」的話是 HIGH = 亮，打 inv 切換
 //
 // 序列埠 115200，USB 口和 UART 口都能下指令：
-//   3              切換 LED3 (亮 ↔ 滅)；135 = 切換 1、3、5
+//   3              只亮 LED3，其他全滅 (印出它的 GPIO 和位置)；135 = 只亮 1、3、5；0 = 全滅
 //   on 1 3 5       這幾顆亮，其他不變 (也可以寫 on 135、on 1,3,5)；on = 全亮
 //   off 2          這幾顆滅，其他不變；off = 全滅
 //   only 4 6       只亮這幾顆，其他全滅
 //   10100000       直接給 8 顆的狀態，第一個字是 LED1，1 = 亮
 //   all / none     全亮 / 全滅
 //   chase [ms]     LED1 → LED8 一顆一顆輪流亮 (預設每顆 5000 ms)，打任何指令 (或 Enter) 停止
-//                  開機時會自動開始，用來看編號順序對不對
 //   inv            切換「LOW = 亮」/「HIGH = 亮」
 //   s (或 Enter)   列出每顆的腳位、座標、亮滅
 //   h              說明
@@ -107,6 +106,18 @@ static void printBrief() {
     out.printf("全亮   (%s)\n", pat);
     return;
   }
+  int only = -1, count = 0;
+  for (int i = 0; i < NUM_LEDS; i++) {
+    if (isOn(ledMask, i)) {
+      only = i;
+      count++;
+    }
+  }
+  if (count == 1) {
+    out.printf("LED%d 亮  GPIO%d  位置 (%.1f, %.1f)   (%s)\n", only + 1, LED_PINS[only], LED_X[only], LED_Z[only],
+               pat);
+    return;
+  }
   out.print("亮：");
   const char *sep = "";
   for (int i = 0; i < NUM_LEDS; i++) {
@@ -128,7 +139,7 @@ static void printTable() {
 }
 
 static void printHelp() {
-  out.println("指令：3 切換 LED3 (135 = 切換 1、3、5)   on 1 3 / off 2 / only 4   10100000 直接給 8 顆");
+  out.println("指令：3 只亮 LED3 (135 = 只亮 1、3、5，0 = 全滅)   on 1 3 加亮 / off 2 熄掉   10100000 直接給 8 顆");
   out.println("      all 全亮   none 全滅   chase [ms] 輪流亮   inv 切換 LOW/HIGH = 亮   s 狀態   h 說明");
 }
 
@@ -264,10 +275,13 @@ static void handleLine(char *s) {
   } else if ((!strcmp(s, "h") || !strcmp(s, "?")) && !*arg) {
     printHelp();
   } else {
-    // 一串燈號 = 切換這幾顆。剛剛為了拆指令字把空白改成結尾，接回去再解析整行
+    // 一串燈號 = 只亮這幾顆。剛剛為了拆指令字把空白改成結尾，接回去再解析整行
     if (cut) *cut = ' ';
-    if (parseLeds(s, m)) {
-      setMask(ledMask ^ m);
+    if (!strcmp(s, "0")) {
+      setMask(0);
+      printBrief();
+    } else if (parseLeds(s, m)) {
+      setMask(m);
       printBrief();
     } else {
       out.printf("? 看不懂：%s\n", s);
@@ -318,8 +332,7 @@ void setup() {
   out.printf("  目前 %s = 亮 (長腳接 3V3、短腳經電阻接 GPIO)。打 on 卻全滅、打 none 卻全亮：打 inv\n",
              levelName(onLevel));
   printHelp();
-  out.println("開機自動輪流亮：看 LED1 → LED8 的順序和位置對不對");
-  startChase("");
+  out.println("輸入號碼 (1~8) 按 Enter，那顆 LED 亮、其他滅；0 = 全滅");
 }
 
 void loop() {
