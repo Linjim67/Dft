@@ -8,8 +8,9 @@
 //      插電前鯨魚要停在 START (22, 54) = LED5 的位置：程式不定位，直接相信這個位置。
 //   2. 遊戲：同時亮 2 個點，用搖桿開鯨魚。
 //   3. 按搖桿按鈕 → 離鯨魚最近的亮點馬上熄滅 (被吃掉，+1 分)
-//      → SECOND_DELAY_MS (1 秒) 後另一個點開始閃，閃 BLINK_TIMES (3) 下、VANISH_MS (1 秒) 內熄滅。
-//      熄滅的點 NEXT_POINT_MS (2 秒) 後換新的點；場上已經沒有點的話不用等，馬上亮新的。
+//      → SECOND_DELAY_MS (1 秒) 後另一個點開始閃：每秒 BLINKS_PER_SEC (3) 下，閃 VANISH_MS (3 秒) 後熄滅；
+//        閃的時候再按一次按鈕 → 馬上熄滅 (不加分)。
+//      還有點在閃的時候不亮新的點；場上沒有點了就馬上亮新的。其他情況熄滅的點 NEXT_POINT_MS (2 秒) 後換新的。
 //      分數印在序列埠。
 //   不用磁簧 (接線還沒對好)：點只會因為按鈕消失，位置全靠航位推算 (和 game.ino 一樣的算法)。
 //
@@ -69,8 +70,8 @@ enum PointState {
   PT_EMPTY,
   PT_LIT,      // 亮著
   PT_DOOMED,   // 亮著，t 時開始閃 (按鈕吃掉另一個點之後)
-  PT_VANISH,   // 閃爍中，VANISH_MS 後熄滅
-  PT_WAIT      // 熄滅了，t 時亮新的點 (場上沒有點就馬上亮)
+  PT_VANISH,   // 閃爍中，VANISH_MS 後 (或再按一次按鈕) 熄滅
+  PT_WAIT      // 熄滅了，t 時亮新的點 (有點在閃就等它消失；場上沒有點就馬上亮)
 };
 
 struct Point {
@@ -113,10 +114,9 @@ const float START_Z_CM = 54.0f;
 const unsigned long INTRO_MS = 5000;         // 插電後燈全亮多久才開始遊戲 (從插電算)
 const int NUM_POINTS = 2;                    // 同時亮幾個點
 const unsigned long SECOND_DELAY_MS = 1000;  // 按按鈕吃掉一個點後，隔多久另一個點開始閃
-const unsigned long VANISH_MS = 1000;        // 閃多久就熄滅
-const int BLINK_TIMES = 3;                   // 這段時間內閃幾下 (每下 = 滅 + 亮)
-const unsigned long BLINK_HALF_MS = VANISH_MS / (2 * BLINK_TIMES);
-const unsigned long NEXT_POINT_MS = 2000;    // 熄滅後隔多久亮新的點 (場上沒有點就不等)
+const unsigned long VANISH_MS = 3000;        // 閃多久就熄滅 (閃的時候按按鈕會提早熄滅)
+const int BLINKS_PER_SEC = 3;                // 每秒閃幾下 (每下 = 滅 + 亮)
+const unsigned long NEXT_POINT_MS = 2000;    // 熄滅後隔多久亮新的點 (場上沒有點就不等；有點在閃就等它消失)
 const float PICK_MIN_DIST_CM = 3.0f;         // 新的點不要亮在鯨魚旁邊
 const float REACH_RADIUS_CM = 1.0f;          // 開到燈周圍這麼近就算到了 (只用來判斷哪些燈碰得到)
 
@@ -592,16 +592,25 @@ void startGame() {
   for (int p = 0; p < NUM_POINTS; p++) lightPoint(p, now);
 }
 
-// 按鈕 (或序列埠 b)：離鯨魚最近的亮點馬上熄滅，SECOND_DELAY_MS 後其他亮著的點開始閃
+// 按鈕 (或序列埠 b)：有點在閃 → 它馬上熄滅；不然離鯨魚最近的亮點被吃掉，SECOND_DELAY_MS 後其他亮著的點開始閃
 void pressButton(const char *how) {
   if (phase == PH_INTRO) {
     out.printf("%s：還在開場，%lu 秒後才開始\n", how, (INTRO_MS - min(millis(), INTRO_MS) + 999) / 1000);
     return;
   }
+  unsigned long now = millis();
+  bool dismissed = false;   // 有點在閃：這次按鈕讓它馬上熄滅
+  for (int p = 0; p < NUM_POINTS; p++) {
+    if (pts[p].st != PT_VANISH) continue;
+    out.printf("%s → LED%d 提早熄滅 (不加分)\n", how, pts[p].led + 1);
+    putOut(pts[p], now);
+    dismissed = true;
+  }
+  if (dismissed) return;
   int best = -1;
   float bestD = 1e9f;
   for (int p = 0; p < NUM_POINTS; p++) {
-    if (pts[p].st != PT_LIT && pts[p].st != PT_DOOMED) continue;   // 閃爍中的不算
+    if (pts[p].st != PT_LIT && pts[p].st != PT_DOOMED) continue;
     float d = distTo(pts[p].led);
     if (d < bestD) {
       bestD = d;
@@ -612,7 +621,6 @@ void pressButton(const char *how) {
     out.printf("%s：現在沒有亮著的點\n", how);
     return;
   }
-  unsigned long now = millis();
   score++;
   out.printf("%s → 吃掉 LED%d (離鯨魚 %.1f cm)。分數 %d\n", how, pts[best].led + 1, bestD, score);
   putOut(pts[best], now);
@@ -636,12 +644,16 @@ void servicePoints(unsigned long now) {
       putOut(pt, now);
     }
   }
-  bool empty = true;
-  for (int p = 0; p < NUM_POINTS; p++) empty = empty && !onField(pts[p]);
+  bool empty = true, blinking = false;
+  for (int p = 0; p < NUM_POINTS; p++) {
+    empty = empty && !onField(pts[p]);
+    blinking = blinking || pts[p].st == PT_DOOMED || pts[p].st == PT_VANISH;
+  }
   for (int p = 0; p < NUM_POINTS; p++) {
     Point &pt = pts[p];
-    bool due = pt.st == PT_EMPTY || (pt.st == PT_WAIT && (long)(now - pt.t) >= 0);
-    if ((pt.st == PT_WAIT || pt.st == PT_EMPTY) && (due || empty)) lightPoint(p, now);   // 場上沒有點 = 不用等
+    if (pt.st != PT_WAIT && pt.st != PT_EMPTY) continue;
+    bool due = pt.st == PT_EMPTY || (long)(now - pt.t) >= 0;
+    if (empty || (due && !blinking)) lightPoint(p, now);   // 場上沒有點 = 不用等；有點要閃 / 在閃 = 等它消失
   }
 }
 
@@ -651,7 +663,7 @@ bool ledWanted(int i, unsigned long now) {
     const Point &pt = pts[p];
     if (pt.led != i) continue;
     if (pt.st == PT_LIT || pt.st == PT_DOOMED) return true;
-    if (pt.st == PT_VANISH) return ((now - pt.t) / BLINK_HALF_MS) % 2 == 1;   // 先滅再亮：一開始閃就看得出來
+    if (pt.st == PT_VANISH) return ((now - pt.t) * 2 * BLINKS_PER_SEC / 1000) % 2 == 1;   // 先滅再亮：一開始閃就看得出來
   }
   return false;
 }
