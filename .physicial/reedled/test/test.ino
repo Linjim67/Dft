@@ -6,15 +6,14 @@
 //     模組 (KY-025 等)：DO 接 GPIO、+ 接 3V3 (不要接 5V)、G 接 GND
 //   LED 1~8      → GPIO 7 16 18 17 9 8 10 11     (長腳接 3V3、短腳經電阻接 GPIO，LOW = 亮)
 //
-// 開機時「不要」把磁鐵放在磁簧開關旁邊：程式會記下每支腳沒有磁鐵時的準位，之後和這個準位不一樣 = 觸發。
-// 所以兩條線的磁簧開關和模組 (碰到時變 LOW 或 HIGH 都可以) 混著接也能用，
-// 而且會印出碰到時是 LOW 還是 HIGH (game.ino 的 REED_ACTIVE_LEVEL 要和它一樣)。
+// 這批磁簧模組：沒有磁鐵 = LOW、磁鐵靠近 = HIGH (2026-12-28 確認，和 game.ino 的 REED_ACTIVE_LEVEL 一樣)。
+// 用固定準位，不在開機時記錄：開機時鯨魚停在某顆磁簧上，那顆直接算「觸發中」，它的 LED 會亮
+// → 亮的 LED 不在鯨魚旁邊 = 這顆磁簧的線接到別的編號。
 //
 // 序列埠 115200，USB 口和 UART 口都能下指令：
 //   s       每個磁簧開關的腳位、沒磁鐵時的準位、現在狀態、觸發次數，以及測過哪幾個
 //   latch   切換「磁鐵離開就滅」/「亮了就一直亮」(一個一個測完，最後 8 顆應該全亮)
 //   c       清除：LED 全滅、次數和「測過」歸零
-//   cal     重新記錄沒有磁鐵時的準位 (先把磁鐵拿遠)
 //   inv     LED 改成 HIGH = 亮 (LED 接法相反時)
 //   h       說明
 
@@ -43,7 +42,8 @@ const float POS_Z[NUM] = {22.5f, 20.5f, 41.5f, 14.0f, 54.0f, 44.5f, 63.0f, 64.0f
 
 // ---------- 參數 ----------
 const uint32_t DEBOUNCE_MS = 20;   // 準位要穩定這麼久才算切換 (磁簧開關會彈跳幾 ms)
-const int CAL_SAMPLES = 20;        // 記錄沒磁鐵的準位：讀 20 次、每次隔 5 ms
+const int CAL_SAMPLES = 20;        // 開機讀磁簧：讀 20 次、每次隔 5 ms
+const int REED_ACTIVE_LEVEL = HIGH;   // 有磁鐵 = HIGH
 
 // 輸出同時送到 USB 口 (Serial) 和 UART 口 (Serial0)。USB 口沒插時寫入會直接丟掉，不會卡住。
 class DualOut : public Print {
@@ -117,54 +117,34 @@ static void printTested() {
 }
 
 // 觸發時是 LOW 還是 HIGH (測過的那些)。和 game.ino 的 REED_ACTIVE_LEVEL 比較
-static void printActiveLevelSummary() {
-  int nLow = 0, nHigh = 0;
-  for (int i = 0; i < NUM; i++) {
-    if (activeLevelSeen[i] == LOW) nLow++;
-    if (activeLevelSeen[i] == HIGH) nHigh++;
-  }
-  if (nLow + nHigh == 0) return;
-  if (nHigh == 0) {
-    out.println("  測過的都是「碰到 = LOW」：game.ino 的 REED_ACTIVE_LEVEL = LOW，不用改");
-  } else if (nLow == 0) {
-    out.println("  測過的都是「碰到 = HIGH」：game.ino 的 REED_ACTIVE_LEVEL 要改成 HIGH");
-  } else {
-    out.printf("  ! 有 %d 個碰到 = LOW、%d 個碰到 = HIGH (兩線磁簧和模組混著接？)：game.ino 目前只能設一種，"
-               "跟我說，改成每個磁簧各自設定\n",
-               nLow, nHigh);
-  }
-}
-
-// 記錄每支腳沒有磁鐵時的準位 (多數決)，讀的時候有變動就提醒
-static void calibrate() {
-  int lowCount[NUM] = {0};
+// 開機讀磁簧 (多數決)：HIGH = 有磁鐵 = 觸發中，讀的時候有變動就提醒
+static void initReeds() {
+  int actCount[NUM] = {0};
   for (int k = 0; k < CAL_SAMPLES; k++) {
-    for (int i = 0; i < NUM; i++) lowCount[i] += digitalRead(REED_PINS[i]) == LOW;
+    for (int i = 0; i < NUM; i++) actCount[i] += digitalRead(REED_PINS[i]) == REED_ACTIVE_LEVEL;
     delay(5);
   }
   uint32_t now = millis();
-  bool warned = false;
   for (int i = 0; i < NUM; i++) {
     Reed &r = reeds[i];
-    r.idle = lowCount[i] * 2 > CAL_SAMPLES ? LOW : HIGH;
-    r.lastRead = digitalRead(REED_PINS[i]);
+    r.idle = REED_ACTIVE_LEVEL == HIGH ? LOW : HIGH;
+    r.active = actCount[i] * 2 > CAL_SAMPLES;
+    r.lastRead = r.active ? REED_ACTIVE_LEVEL : r.idle;
     r.lastChange = now;
-    r.active = r.lastRead != r.idle;
     r.since = now;
-    if (lowCount[i] != 0 && lowCount[i] != CAL_SAMPLES) {
-      out.printf("  ! 磁簧 %d (GPIO%d) 記錄時準位一直在跳：線鬆了、或磁鐵在旁邊。拿開磁鐵後打 cal\n", i + 1,
-                 REED_PINS[i]);
-      warned = true;
-    } else if (r.idle == LOW) {
-      out.printf("  磁簧 %d (GPIO%d) 沒磁鐵時是 LOW：兩條線的磁簧開關應該是 HIGH，"
-                 "是的話代表磁鐵在旁邊或短路到 GND (拿開後打 cal)；模組可以是 LOW\n",
-                 i + 1, REED_PINS[i]);
-      warned = true;
+    if (actCount[i] != 0 && actCount[i] != CAL_SAMPLES) {
+      out.printf("  ! 磁簧 %d (GPIO%d) 準位一直在跳：線鬆了、或磁鐵剛好在感應邊緣\n", i + 1, REED_PINS[i]);
     }
   }
-  out.print("沒有磁鐵時：");
-  for (int i = 0; i < NUM; i++) out.printf("%s%d=%s", i ? "  " : "", i + 1, levelName(reeds[i].idle));
-  out.println(warned ? "   (上面有提醒)" : "");
+  out.printf("開機時 (%s = 有磁鐵)：", levelName(REED_ACTIVE_LEVEL));
+  for (int i = 0; i < NUM; i++) out.printf("%s%d=%s", i ? "  " : "", i + 1, levelName(reeds[i].lastRead));
+  out.println();
+  for (int i = 0; i < NUM; i++) {
+    if (!reeds[i].active) continue;
+    out.printf("  磁簧 %d (GPIO%d) 開機時就有磁鐵 → LED%d 亮。鯨魚停在哪顆燈旁邊，亮的就應該是那顆；"
+               "不是的話，這顆磁簧的線接到別的編號了\n",
+               i + 1, REED_PINS[i], i + 1);
+  }
 }
 
 static void printTable() {
@@ -179,11 +159,10 @@ static void printTable() {
                LED_PINS[i], r.lit ? "亮" : "滅", POS_X[i], POS_Z[i]);
   }
   printTested();
-  printActiveLevelSummary();
 }
 
 static void printHelp() {
-  out.println("指令：s 狀態   latch 切換亮了就一直亮   c 清除   cal 重新記錄沒磁鐵的準位   inv LED HIGH/LOW = 亮   h 說明");
+  out.println("指令：s 狀態   latch 切換亮了就一直亮   c 清除   inv LED HIGH/LOW = 亮   h 說明");
 }
 
 // 其他也正在觸發的磁簧 (除了 self)
@@ -210,10 +189,7 @@ static void onTrigger(int i, uint32_t now) {
   warnOthersActive(i);
   if (first) {
     printTested();
-    if (testedCount() == NUM) {
-      out.println("  8 個都測過了！");
-      printActiveLevelSummary();
-    }
+    if (testedCount() == NUM) out.println("  8 個都測過了！");
   }
 }
 
@@ -275,10 +251,6 @@ static void handleLine(char *s) {
   } else if (!strcmp(s, "c")) {
     clearAll();
     out.println("已清除：LED 全滅、次數和「測過」歸零");
-  } else if (!strcmp(s, "cal")) {
-    out.println("重新記錄沒有磁鐵時的準位 (磁鐵要拿遠)...");
-    calibrate();
-    clearAll();
   } else if (!strcmp(s, "inv")) {
     ledOnLevel = ledOnLevel == LOW ? HIGH : LOW;
     for (int i = 0; i < NUM; i++) setLed(i, reeds[i].lit);
@@ -337,7 +309,7 @@ void setup() {
   out.print("\n  LED  1~8 → GPIO");
   for (int i = 0; i < NUM; i++) out.printf(" %d", LED_PINS[i]);
   out.println();
-  calibrate();
+  initReeds();
   for (int i = 0; i < NUM; i++) {
     if (reeds[i].active) setLed(i, true);
   }
