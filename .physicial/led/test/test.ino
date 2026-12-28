@@ -25,9 +25,9 @@ const int NUM_LEDS = 8;
 const int LED_PINS[NUM_LEDS] = {7, 16, 17, 18, 8, 9, 10, 11};
 const int RGB_LED_PIN = 48;   // 板上 RGB 燈 (WS2812)，開機時關掉
 
-// 燈在板子上的位置 (cm，左上角的馬達是 (0,0)，z 往下)，只用來印出來方便對照
-const float LED_X[NUM_LEDS] = {14.1f, 32.8f, 19.9f, 7.7f, 39.6f, 25.5f, 10.5f, 34.5f};
-const float LED_Z[NUM_LEDS] = {17.3f, 17.2f, 28.4f, 36.7f, 33.5f, 49.3f, 60.8f, 60.8f};
+// 燈在板子上的位置 (cm，左上角的馬達是 (0,0)、右馬達 (37,0)，z 往下；2026-12-28 實測)，只用來印出來方便對照
+const float LED_X[NUM_LEDS] = {29.5f, 8.5f, 27.0f, 33.0f, 22.0f, 11.5f, 27.0f, 11.0f};
+const float LED_Z[NUM_LEDS] = {22.5f, 20.5f, 41.5f, 14.0f, 54.0f, 44.5f, 63.0f, 64.0f};
 
 // ---------- 參數 ----------
 const int DEFAULT_ON_LEVEL = LOW;          // 和 game.ino 的 LED_ON_LEVEL 一樣

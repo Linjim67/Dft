@@ -17,6 +17,12 @@
 // 接線 (和 game.ino 一樣)
 //   MG996R 左 / 右 訊號 → GPIO 5 / 6   (電源直接從 5V 變壓器，GND 共地)
 //   搖桿 u / v → GPIO 1 / 2，按鈕 → GPIO 42 (另一端接 GND)，搖桿 VCC → 3V3
+//   磁簧開關 1~8 → GPIO 12 13 14 3 41 40 39 38 (內建上拉，和 game.ino 一樣)
+//
+// 參考點：鯨魚 (磁鐵) 經過磁簧開關時，用那個磁簧的實測位置修正位置估算。
+//   開機時記下每個磁簧沒有磁鐵時的準位 (開機時鯨魚不要停在磁簧上)，之後準位改變 = 觸發。
+//   觸發時估算位置若在磁簧的感應範圍 (ref r) 外，就拉到範圍邊上最近的點；差太多 (誤觸 / 接錯) 不修正。
+//   每次都會印出估算差多少：老是往同一邊差 = 轉速或方向還沒調好。
 //
 // 序列埠 115200，打 h 看全部指令。
 //   只按 Enter (空白行) 或按搖桿按鈕 = 馬上停止。開機時完全不送脈衝，馬達不會動。
@@ -29,6 +35,7 @@
 //   4. 直線測試：line 10 0、line -10 0、line 0 10、line 0 -10，看鯨魚是不是走直線、距離對不對。
 //   5. go → 用搖桿操控。方向反了 inv u / inv v；速度 vmax；中心太敏感 dz。
 //   6. save 存起來 (重開機還在)，show 印出全部參數。
+//   7. 開著搖桿讓鯨魚經過磁簧，看參考點修正印出的誤差 (ref 看 8 個磁簧的狀態)。
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -68,12 +75,27 @@ struct Plan {
 
 enum Mode { MODE_IDLE, MODE_JOY, MODE_JOG, MODE_LINE, MODE_RAW };
 
+struct ReedRef {
+  int idle;                   // 沒有磁鐵時的準位 (開機 / ref cal 時記錄)
+  int lastRead;               // 最近一次讀到的 (還沒去彈跳)
+  unsigned long lastChange;   // lastRead 最近一次改變的時間
+  bool active;                // 去彈跳後：觸發中
+  uint32_t count;             // 觸發幾次
+  bool hasErr;                // 有沒有記到誤差
+  float errX, errZ;           // 最近一次觸發時：估算位置 - 磁簧位置 (cm)
+};
+
 // ---------- 腳位 ----------
 const int SERVO_PIN[2] = {5, 6};
 const int JOY_U_PIN = 1;     // ADC1_CH0
 const int JOY_V_PIN = 2;     // ADC1_CH1
 const int JOY_BTN_PIN = 42;  // 按下接 GND (內建上拉)
 const int RGB_LED_PIN = 48;   // 板上 RGB 燈 (WS2812)，開機時關掉
+const int NUM_REEDS = 8;
+const int REED_PINS[NUM_REEDS] = {12, 13, 14, 3, 41, 40, 39, 38};
+// 磁簧開關的實際位置 (2026-12-28 實測，馬達間距 37 cm)
+const float REED_X[NUM_REEDS] = {29.5f, 8.5f, 27.0f, 33.0f, 22.0f, 11.5f, 27.0f, 11.0f};
+const float REED_Z[NUM_REEDS] = {22.5f, 20.5f, 41.5f, 14.0f, 54.0f, 44.5f, 63.0f, 64.0f};
 
 // ---------- 固定參數 ----------
 const int SERVO_PWM_FREQ = 50;   // 週期 20000 µs
@@ -88,10 +110,13 @@ const unsigned long STATUS_MS = 250;
 const unsigned long PROGRESS_MS = 500;
 const unsigned long DEBOUNCE_MS = 30;
 const float DEFAULT_TEST_SPEED_CMS = 3.0f;   // jog / line 沒給速度時用這個
+const unsigned long REED_DEBOUNCE_MS = 20;    // 磁簧準位要穩定這麼久才算切換
+const float DEFAULT_REF_RANGE_CM = 1.0f;      // 磁簧感應得到磁鐵的距離 (請實測，ref r 可改)
+const float REF_MAX_ERR_CM = 8.0f;            // 估算和磁簧差超過這個就不修正 (多半是誤觸、接錯或估算已經跑掉)
 
 const Config DEFAULT_CONFIG = {
     CONFIG_MAGIC,
-    40.0f,   // distCm
+    37.0f,   // distCm (2026-12-28 實測)
     12.0f,   // spanCm (沿用 game.ino，請實測)
     2.0f,    // spoolRadiusCm (20 mm)
     {
@@ -102,7 +127,7 @@ const Config DEFAULT_CONFIG = {
     0.10f,   // joyDeadzone
     false,   // invU
     false,   // invV
-    2.0f, 38.0f, 8.0f, 70.0f,   // 安全區方框
+    2.0f, 35.0f, 8.0f, 70.0f,   // 安全區方框
 };
 
 // 輸出同時送到 USB 口 (Serial) 和 UART 口 (Serial0)。USB 口沒插時寫入會直接丟掉，不會卡住。
@@ -127,7 +152,7 @@ float minTension = DEFAULT_MIN_TENSION;   // 另外存在 flash 的 "tmin"，不
 // ---------- 狀態 ----------
 Mode mode = MODE_IDLE;
 bool pulsesOn = false;   // 開機時完全不送脈衝；馬達動過之後，停止時改送停止脈寬
-float posX = 20.0f, posZ = 20.0f;   // 估算的鯨魚位置
+float posX = 18.5f, posZ = 20.0f;   // 估算的鯨魚位置 (開機預設：兩馬達中間下方 20 cm，請用 pos 輸入)
 float lenL = 0.0f, lenR = 0.0f;     // 估算的線長
 float lastUs[2] = {0, 0};           // 實際送出的脈寬 (已經量化到 LEDC 的 1.22 µs 一格；0 = 沒送)
 float vEff[2] = {0, 0};             // 目前送出的脈寬在模型裡的線速度 (cm/s)，拿來推算線長
@@ -142,6 +167,11 @@ int lastJogMotor = -1;
 float lastJogStartLen = 0.0f, lastJogCmd = 0.0f;
 
 float lineTX = 0.0f, lineTZ = 0.0f, lineSpeed = 0.0f;
+float velX = 0.0f, velZ = 0.0f;   // 估算位置最近的移動速度 (cm/s)，參考點修正時拿來判斷鯨魚從哪邊來
+
+ReedRef reeds[NUM_REEDS];
+bool refOn = true;                          // 參考點修正開關 (ref on / off)
+float refRangeCm = DEFAULT_REF_RANGE_CM;    // 不存進 flash
 
 bool statusOn = true;
 bool wasDeflected = false;
@@ -343,11 +373,17 @@ void integrateNow() {
   unsigned long now = millis();
   float dt = (now - lastIntegrateMs) / 1000.0f;
   lastIntegrateMs = now;
-  if (dt <= 0.0f || (vEff[0] == 0.0f && vEff[1] == 0.0f)) return;
+  if (dt <= 0.0f) return;
+  if (vEff[0] == 0.0f && vEff[1] == 0.0f) {
+    velX = velZ = 0.0f;
+    return;
+  }
   lenL += vEff[0] * dt;
   lenR += vEff[1] * dt;
   float x, z;
   if (forwardKin(lenL, lenR, x, z)) {
+    velX = (x - posX) / dt;
+    velZ = (z - posZ) / dt;
     posX = x;
     posZ = z;
   }
@@ -491,6 +527,7 @@ void printHelp() {
   out.println(" vmax <cm/s>  dz <0~0.5>  inv <u|v>  cal   搖桿：最高速度 / 死區 / 反向 / 重新校正中心");
   out.println(" spool <cm> 捲線輪半徑   span <cm> 綁點距離   dist <cm> 馬達距離");
   out.println(" box <xmin> <xmax> <zmin> <zmax>   安全區方框      tmin <0.03~0.5>  每條線最少承受的重量比例");
+  out.println(" ref  參考點 (磁簧) 狀態   ref on|off  開關   ref r <cm>  感應範圍   ref cal  重新記錄沒磁鐵的準位");
   out.println(" j  狀態列開關   show  全部參數   save  存到 flash   defaults  回到預設   h  說明");
 }
 
@@ -514,6 +551,8 @@ void printConfig() {
   out.printf("位置 (%.1f, %.1f) cm、線長 左 %.1f 右 %.1f cm、張力 左 %.2f 右 %.2f%s\n", posX, posZ, lenL, lenR,
              ok ? tL : 0.0f, ok ? tR : 0.0f, isSafe(posX, posZ) ? "" : "  ! 不在安全區");
   printReach();
+  out.printf("參考點 (磁簧 %d 個)：%s，感應範圍 %.1f cm，差超過 %.0f cm 不修正。打 ref 看每個磁簧\n", NUM_REEDS,
+             refOn ? "開" : "關", refRangeCm, REF_MAX_ERR_CM);
 }
 
 void printJoyStatus(bool dry, float u, float v, const Plan &p) {
@@ -811,6 +850,152 @@ void geometryChanged() {
   lastJogMotor = -1;
 }
 
+// ==========================================
+// 參考點 (磁簧開關)
+// ==========================================
+const char *levelName(int level) { return level == LOW ? "LOW" : "HIGH"; }
+
+// 記錄每個磁簧沒有磁鐵時的準位 (讀 20 次、多數決)。讀的時候有變動就提醒
+void calibrateReeds() {
+  int lowCount[NUM_REEDS] = {0};
+  for (int k = 0; k < 20; k++) {
+    for (int i = 0; i < NUM_REEDS; i++) lowCount[i] += digitalRead(REED_PINS[i]) == LOW;
+    delay(5);
+  }
+  unsigned long now = millis();
+  out.print("磁簧沒有磁鐵時：");
+  for (int i = 0; i < NUM_REEDS; i++) {
+    ReedRef &r = reeds[i];
+    r.idle = lowCount[i] > 10 ? LOW : HIGH;
+    r.lastRead = r.idle;
+    r.lastChange = now;
+    r.active = false;
+    out.printf("%s%d=%s%s", i ? "  " : "", i + 1, levelName(r.idle),
+               (lowCount[i] != 0 && lowCount[i] != 20) ? "(在跳!)" : "");
+  }
+  out.println();
+}
+
+// 磁簧 i 剛觸發 = 磁鐵剛進到半徑 refRangeCm 的感應圓。猜鯨魚真的在圓上哪一點：
+//   有在動：照估算的移動方向和側向位置，取這條路線「進圓」的那一點
+//           (轉速不準時，誤差大多在前進方向上，估算可能已經在圓裡面或還沒到)
+//   沒在動：圓上離估算最近的點；估算已經在圓裡面就不用改
+void refPoint(int i, float &nx, float &nz) {
+  float r = refRangeCm;
+  float ex = posX - REED_X[i], ez = posZ - REED_Z[i];
+  float sp = sqrtf(velX * velX + velZ * velZ);
+  if (sp > 0.2f) {
+    float ux = velX / sp, uz = velZ / sp;   // 前進方向
+    float tx = -uz, tz = ux;                // 側向
+    float lat = ex * tx + ez * tz;
+    if (fabsf(lat) < r) {
+      float back = sqrtf(r * r - lat * lat);
+      nx = REED_X[i] + lat * tx - back * ux;
+      nz = REED_Z[i] + lat * tz - back * uz;
+    } else {   // 照估算的路線根本碰不到圓：取側邊的切點
+      float sg = lat > 0.0f ? 1.0f : -1.0f;
+      nx = REED_X[i] + sg * r * tx;
+      nz = REED_Z[i] + sg * r * tz;
+    }
+    return;
+  }
+  float d = sqrtf(ex * ex + ez * ez);
+  if (d <= r || d < 1e-4f) {
+    nx = posX;
+    nz = posZ;
+    return;
+  }
+  nx = REED_X[i] + ex / d * r;
+  nz = REED_Z[i] + ez / d * r;
+}
+
+// 磁簧 i 觸發：用它的位置修正估算
+void onReedTrigger(int i) {
+  ReedRef &r = reeds[i];
+  r.count++;
+  integrateNow();   // 先把到現在為止的移動算進估算
+  float dc = sqrtf((posX - REED_X[i]) * (posX - REED_X[i]) + (posZ - REED_Z[i]) * (posZ - REED_Z[i]));
+  out.printf("[磁簧 %d (%.1f, %.1f)] 估算 (%.1f, %.1f)", i + 1, REED_X[i], REED_Z[i], posX, posZ);
+  if (dc > REF_MAX_ERR_CM) {
+    out.printf(" 離磁簧 %.1f cm，超過 %.0f cm，不修正 (誤觸、接錯，或估算已經跑掉；確定鯨魚在這裡就打 pos %.1f %.1f)\n",
+               dc, REF_MAX_ERR_CM, REED_X[i], REED_Z[i]);
+    return;
+  }
+  float nx, nz;
+  refPoint(i, nx, nz);
+  float ex = posX - nx, ez = posZ - nz;   // 估算差多少 (估算 - 猜的真位置)
+  r.hasErr = true;
+  r.errX = ex;
+  r.errZ = ez;
+  if (sqrtf(ex * ex + ez * ez) < 0.1f) {
+    out.println("，差不到 0.1 cm，不用修正");
+  } else if (!refOn) {
+    out.printf("，估算差 x %+.1f、z %+.1f cm。參考點關閉，不修正\n", ex, ez);
+  } else if (mode == MODE_JOG) {
+    out.printf("，估算差 x %+.1f、z %+.1f cm。jog 中不修正 (會讓 meas 算錯)\n", ex, ez);
+  } else {
+    posX = nx;
+    posZ = nz;
+    lengthsAt(posX, posZ, lenL, lenR);
+    lastJogMotor = -1;   // 線長改了，上一次 jog 的 meas 不能再用
+    out.printf(" → 修正成 (%.1f, %.1f)，估算差 x %+.1f、z %+.1f cm\n", posX, posZ, ex, ez);
+  }
+}
+
+void serviceReeds() {
+  unsigned long now = millis();
+  for (int i = 0; i < NUM_REEDS; i++) {
+    ReedRef &r = reeds[i];
+    int v = digitalRead(REED_PINS[i]);
+    if (v != r.lastRead) {
+      r.lastRead = v;
+      r.lastChange = now;
+    }
+    bool act = r.lastRead != r.idle;
+    if (act == r.active || now - r.lastChange < REED_DEBOUNCE_MS) continue;
+    r.active = act;
+    if (act) onReedTrigger(i);
+  }
+}
+
+void printRefStatus() {
+  out.printf("--- 參考點：%s，感應範圍 %.1f cm，差超過 %.0f cm 不修正 ---\n", refOn ? "開" : "關", refRangeCm,
+             REF_MAX_ERR_CM);
+  for (int i = 0; i < NUM_REEDS; i++) {
+    const ReedRef &r = reeds[i];
+    out.printf("  磁簧 %d  GPIO%-2d (%4.1f, %4.1f)  沒磁鐵 %-4s 現在 %-4s %s 觸發 %3lu 次", i + 1, REED_PINS[i],
+               REED_X[i], REED_Z[i], levelName(r.idle), levelName(digitalRead(REED_PINS[i])),
+               r.active ? "觸發中" : "      ", (unsigned long)r.count);
+    if (r.hasErr) out.printf("  上次差 x %+.1f z %+.1f", r.errX, r.errZ);
+    if (!isSafe(REED_X[i], REED_Z[i])) {
+      char why[112];
+      whyUnsafe(REED_X[i], REED_Z[i], why, sizeof why);
+      out.printf("  ! 不在安全區：%s", why);
+    }
+    out.println();
+  }
+}
+
+void cmdRef(int n, char **tok) {
+  float a = 0;
+  if (n == 1) {
+    printRefStatus();
+  } else if (n == 2 && !strcmp(tok[1], "on")) {
+    refOn = true;
+    out.println("參考點修正：開");
+  } else if (n == 2 && !strcmp(tok[1], "off")) {
+    refOn = false;
+    out.println("參考點修正：關 (觸發時只印誤差)");
+  } else if (n == 3 && !strcmp(tok[1], "r") && numArg(tok[2], a) && a >= 0.0f && a <= 5.0f) {
+    refRangeCm = a;
+    out.printf("磁簧感應範圍 %.1f cm\n", a);
+  } else if (n == 2 && !strcmp(tok[1], "cal")) {
+    calibrateReeds();
+  } else {
+    out.println("? ref / ref on / ref off / ref r <0~5 cm> / ref cal");
+  }
+}
+
 void handleLine(char *s) {
   char *tok[6];
   int n = 0;
@@ -921,6 +1106,8 @@ void handleLine(char *s) {
   } else if (!strcmp(c, "tmin") && n == 2 && numArg(tok[1], a) && a >= 0.03f && a <= 0.5f) {
     minTension = a;
     out.printf("每條線至少承受鯨魚重量的 %.2f 倍。目前位置%s\n", a, isSafe(posX, posZ) ? "在安全區內" : "不在安全區內");
+  } else if (!strcmp(c, "ref")) {
+    cmdRef(n, tok);
   } else if (!strcmp(c, "j")) {
     statusOn = !statusOn;
     out.printf("狀態列 %s\n", statusOn ? "開" : "關");
@@ -1004,6 +1191,7 @@ void setup() {
   writeUs(0, 0);
   writeUs(1, 0);
   pinMode(JOY_BTN_PIN, INPUT_PULLUP);
+  for (int i = 0; i < NUM_REEDS; i++) pinMode(REED_PINS[i], INPUT_PULLUP);
   analogReadResolution(12);
 
   Serial.begin(115200);
@@ -1030,6 +1218,7 @@ void setup() {
   btnLastChange = millis();
   out.println("校正搖桿中心，不要碰搖桿...");
   calibrateJoystick();
+  calibrateReeds();
   lengthsAt(posX, posZ, lenL, lenR);
   lastIntegrateMs = millis();
   printConfig();
@@ -1040,6 +1229,7 @@ void setup() {
 void loop() {
   readSerial();
   serviceButton();
+  serviceReeds();
 
   unsigned long now = millis();
   if (now - lastCtrlMs < CTRL_MS) return;
