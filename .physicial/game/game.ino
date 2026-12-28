@@ -3,8 +3,9 @@
 // 座標 (cm)：左馬達 (0,0)、右馬達 (37,0)，x 往右、z 往下為正。鯨魚位置 = 兩個綁點的中點 (磁鐵裝在這)。
 //
 // 流程
-//   1. 開機：校正搖桿 (不要碰搖桿)、記下每個磁簧沒有磁鐵時的準位 (開機時鯨魚不要停在磁簧上)。
-//   2. 定位：先假設鯨魚在 START (20, 20)，3 秒後自動走到定位點 = 磁簧 5 (22, 54)，路上 8 顆燈隨機亮暗。
+//   1. 開機：校正搖桿 (不要碰搖桿)、讀磁簧：鯨魚停在哪顆磁簧上 (那顆讀 HIGH) → 開機就知道確切位置。
+//   2. 定位：沒停在磁簧上就假設鯨魚在 START (20, 20)。3 秒後自動走到定位點 = 磁簧 5 (22, 54)，路上 8 顆燈隨機亮暗。
+//      開機時就停在磁簧 5 上 → 3 秒後直接開始遊戲。
 //      磁簧 5 觸發 → 知道確切位置 → 開始遊戲。
 //      走到了卻沒觸發 (起始位置猜錯) → 在定位點周圍繞圈找 (最遠 SEARCH_RADIUS_CM)。
 //      還是找不到 → 停下來、LED5 恆亮：用搖桿自己把鯨魚開到 LED5，碰到就開始。
@@ -69,7 +70,7 @@ struct Plan {
 };
 
 struct ReedRef {
-  int idle;                   // 沒有磁鐵時的準位
+  int idle;                   // 沒有磁鐵時的準位 (= REED_ACTIVE_LEVEL 的相反)
   int lastRead;
   unsigned long lastChange;
   bool active;
@@ -171,6 +172,9 @@ const unsigned long CTRL_MS = 20;
 const float CTRL_S = CTRL_MS / 1000.0f;
 const unsigned long DEBOUNCE_MS = 30;
 const unsigned long REED_DEBOUNCE_MS = 20;
+// 這批磁簧模組：沒有磁鐵 = LOW、磁鐵靠近 = HIGH (2026-12-28：兩次開機各只有一顆讀 HIGH，就是鯨魚停著的那顆)。
+// 用固定準位，不拿開機時讀到的當「沒磁鐵」：開機時鯨魚停在磁簧上也不會記反，而且開機就知道鯨魚在哪
+const int REED_ACTIVE_LEVEL = HIGH;
 
 const Config DEFAULT_CONFIG = {
     CONFIG_MAGIC,
@@ -836,6 +840,12 @@ int stepToward(float speed) {
 }
 
 void startHoming(const char *why) {
+  if (reeds[HOME_REED].active) {   // 鯨魚已經停在定位點的磁簧上
+    holdStill();
+    setPosition(POS_X[HOME_REED], POS_Z[HOME_REED]);
+    startGame("鯨魚已經在定位點");
+    return;
+  }
   phase = PH_HOMING;
   phaseStartMs = millis();
   setTarget(POS_X[HOME_REED], POS_Z[HOME_REED]);
@@ -879,6 +889,12 @@ void enterManual() {
 
 // 起始位置不確定 (沒有電腦可以打 pos) 時按搖桿按鈕：不自動走，直接讓玩家自己開
 void skipHoming() {
+  if (reeds[HOME_REED].active) {
+    holdStill();
+    setPosition(POS_X[HOME_REED], POS_Z[HOME_REED]);
+    startGame("按鈕：鯨魚已經在定位點");
+    return;
+  }
   enterManual();
   out.printf("按鈕 → 跳過自動定位：用搖桿把鯨魚開到 LED%d (恆亮) 那裡，碰到就開始遊戲\n", HOME_REED + 1);
   out.printf("  估算位置還是 (%.1f, %.1f)：推不動的方向是程式以為到邊界了，換個方向繞，或先經過任何一顆燈 (磁簧會修正位置)\n",
@@ -920,25 +936,38 @@ void tickHoming() {
 // ==========================================
 // 13. 磁簧：參考點修正 + 定位 + 碰燈
 // ==========================================
-void calibrateReeds() {
-  int lowCount[NUM] = {0};
+// 開機讀磁簧 (不用記準位：HIGH = 有磁鐵)。有一顆有磁鐵 = 鯨魚停在那顆上 → 回傳它的編號；沒有或不只一顆 → -1
+int readReedsAtBoot() {
+  int actCount[NUM] = {0};
   for (int k = 0; k < 20; k++) {
-    for (int i = 0; i < NUM; i++) lowCount[i] += digitalRead(REED_PINS[i]) == LOW;
+    for (int i = 0; i < NUM; i++) actCount[i] += digitalRead(REED_PINS[i]) == REED_ACTIVE_LEVEL;
     delay(5);
   }
   unsigned long now = millis();
-  out.print("磁簧沒有磁鐵時：");
+  int found = -1, n = 0;
+  out.printf("磁簧 (%s = 有磁鐵)：", REED_ACTIVE_LEVEL == HIGH ? "HIGH" : "LOW");
   for (int i = 0; i < NUM; i++) {
     ReedRef &r = reeds[i];
-    r.idle = lowCount[i] > 10 ? LOW : HIGH;
-    r.lastRead = r.idle;
+    bool act = actCount[i] > 10;
+    r.idle = REED_ACTIVE_LEVEL == HIGH ? LOW : HIGH;
+    r.lastRead = act ? REED_ACTIVE_LEVEL : r.idle;
     r.lastChange = now;
-    r.active = false;
+    r.active = act;   // 開機時就有磁鐵：不算一次觸發
     r.count = 0;
-    out.printf("%s%d=%s%s", i ? "  " : "", i + 1, r.idle == LOW ? "LOW" : "HIGH",
-               (lowCount[i] != 0 && lowCount[i] != 20) ? "(在跳!)" : "");
+    if (act) {
+      found = i;
+      n++;
+    }
+    out.printf("%s%d=%s%s", i ? "  " : "", i + 1, r.lastRead == LOW ? "LOW" : "HIGH",
+               (actCount[i] != 0 && actCount[i] != 20) ? "(在跳!)" : "");
   }
   out.println();
+  if (n == 1) {
+    out.printf("鯨魚停在磁簧 %d 上 → 位置 = (%.1f, %.1f)\n", found + 1, POS_X[found], POS_Z[found]);
+    return found;
+  }
+  if (n > 1) out.println("! 不只一顆磁簧有磁鐵：不知道鯨魚停在哪顆上");
+  return -1;
 }
 
 // 磁簧剛觸發 = 磁鐵剛進到半徑 REF_RANGE_CM 的感應圓。猜真的位置在圓上哪一點：
@@ -1186,7 +1215,11 @@ void setup() {
   setupOled();
   out.println("校正搖桿中心，不要碰搖桿...");
   calibrateJoystick();
-  calibrateReeds();
+  int bootReed = readReedsAtBoot();
+  if (bootReed >= 0) {
+    posX = POS_X[bootReed];
+    posZ = POS_Z[bootReed];
+  }
   btnStable = btnLastRead = digitalRead(JOY_BTN_PIN);
   btnLastChange = millis();
 
@@ -1200,9 +1233,13 @@ void setup() {
   }
   phase = PH_COUNTDOWN;
   phaseStartMs = now;
-  out.printf("假設鯨魚在 (%.1f, %.1f)。%lu 秒後自動走到定位點 (Enter 取消；位置不對先打 pos <x> <z>；"
-             "按搖桿按鈕 = 不自動走，自己開到 LED%d)\n",
-             posX, posZ, COUNTDOWN_MS / 1000, HOME_REED + 1);
+  if (bootReed == HOME_REED) {
+    out.printf("鯨魚已經在定位點：%lu 秒後開始遊戲 (Enter 取消)\n", COUNTDOWN_MS / 1000);
+  } else {
+    out.printf("%s鯨魚在 (%.1f, %.1f)。%lu 秒後自動走到定位點 (Enter 取消；位置不對先打 pos <x> <z>；"
+               "按搖桿按鈕 = 不自動走，自己開到 LED%d)\n",
+               bootReed >= 0 ? "" : "假設", posX, posZ, COUNTDOWN_MS / 1000, HOME_REED + 1);
+  }
   printHelp();
   lastCtrlMs = lastStatusMs = millis();
 }
