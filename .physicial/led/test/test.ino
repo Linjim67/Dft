@@ -13,7 +13,8 @@
 //   only 4 6       只亮這幾顆，其他全滅
 //   10100000       直接給 8 顆的狀態，第一個字是 LED1，1 = 亮
 //   all / none     全亮 / 全滅
-//   chase [ms]     LED1 → LED8 一顆一顆輪流亮 (預設 500 ms)，打任何指令 (或 Enter) 停止
+//   chase [ms]     LED1 → LED8 一顆一顆輪流亮 (預設每顆 1000 ms)，打任何指令 (或 Enter) 停止
+//                  開機時會自動開始，用來看編號順序對不對
 //   inv            切換「LOW = 亮」/「HIGH = 亮」
 //   s (或 Enter)   列出每顆的腳位、座標、亮滅
 //   h              說明
@@ -31,7 +32,7 @@ const float LED_Z[NUM_LEDS] = {22.5f, 20.5f, 41.5f, 14.0f, 54.0f, 44.5f, 63.0f, 
 
 // ---------- 參數 ----------
 const int DEFAULT_ON_LEVEL = LOW;          // 和 game.ino 的 LED_ON_LEVEL 一樣
-const uint32_t DEFAULT_CHASE_MS = 500;
+const uint32_t DEFAULT_CHASE_MS = 1000;
 const uint32_t MIN_CHASE_MS = 20;
 const uint32_t MAX_CHASE_MS = 10000;
 const uint8_t ALL_MASK = (1u << NUM_LEDS) - 1;
@@ -198,6 +199,7 @@ static void serviceChase() {
   if (now - chaseLast < chaseMs) return;
   chaseLast = now;
   chaseIdx = (chaseIdx + 1) % NUM_LEDS;
+  if (chaseIdx == 0) out.println("--- 再一輪 ---");
   writeLeds(1u << chaseIdx);
   printChaseStep();
 }
@@ -309,14 +311,15 @@ void setup() {
   while (!Serial && millis() - t0 < 1500) delay(10);
 
   out.println();
-  out.println("LED 測試：8 顆 LED，開機全滅");
+  out.println("LED 測試：8 顆 LED");
   out.print("  LED 1~8 → GPIO");
   for (int i = 0; i < NUM_LEDS; i++) out.printf(" %d", LED_PINS[i]);
   out.println();
   out.printf("  目前 %s = 亮 (長腳接 3V3、短腳經電阻接 GPIO)。打 on 卻全滅、打 none 卻全亮：打 inv\n",
              levelName(onLevel));
-  out.println("  先打 chase 看 LED1 → LED8 的順序和位置對不對");
   printHelp();
+  out.println("開機自動輪流亮：看 LED1 → LED8 的順序和位置對不對");
+  startChase("");
 }
 
 void loop() {
