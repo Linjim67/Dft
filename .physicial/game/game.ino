@@ -8,9 +8,10 @@
 //      磁簧 5 觸發 → 知道確切位置 → 開始遊戲。
 //      走到了卻沒觸發 (起始位置猜錯) → 在定位點周圍繞圈找 (最遠 SEARCH_RADIUS_CM)。
 //      還是找不到 → 停下來、LED5 恆亮：用搖桿自己把鯨魚開到 LED5，碰到就開始。
+//      起始位置不確定 (沒有電腦可以打 pos) → 倒數或自動定位時按搖桿按鈕，一樣改成 LED5 恆亮、自己開過去。
 //   3. 遊戲：同時亮 2 顆。鯨魚走過亮著的燈 → 熄滅、+1 分，2 秒後換另一顆亮。
 //      一顆燈亮了 LIT_TIMEOUT_MS 還沒被碰到 → 閃 3 下後熄滅，3 秒後換另一顆亮。
-//      搖桿按鈕 = 分數歸零。分數印在序列埠 (有接 OLED 也會顯示)。
+//      搖桿按鈕 = 分數歸零 (遊戲中)。分數印在序列埠 (有接 OLED 也會顯示)。
 //
 // 位置：航位推算 (和搖桿測試一樣，把實際送出的脈寬換成線速度 × 時間) + 經過任何磁簧就用它的實測位置修正。
 // 參數：讀搖桿測試 (joystick/test) save 的參數 (停止點、方向、轉速、綁點距離、搖桿設定、安全區、tmin)。
@@ -570,7 +571,9 @@ void tickJoystick() {
 }
 
 void resetScore();
+void skipHoming();
 
+// 按鈕：遊戲中 = 分數歸零；倒數 / 自動定位中 = 跳過自動定位，改成用搖桿自己開到定位點
 void serviceButton() {
   int r = digitalRead(JOY_BTN_PIN);
   unsigned long now = millis();
@@ -580,9 +583,12 @@ void serviceButton() {
   }
   if (r == btnStable || now - btnLastChange < DEBOUNCE_MS) return;
   btnStable = r;
-  if (r == LOW && phase == PH_PLAY) {
+  if (r != LOW) return;
+  if (phase == PH_PLAY) {
     resetScore();
     out.println("按鈕 → 分數歸零");
+  } else if (phase == PH_COUNTDOWN || phase == PH_HOMING || phase == PH_SEARCH) {
+    skipHoming();
   }
 }
 
@@ -865,10 +871,22 @@ void buildSearch() {
   }
 }
 
-void homingFailed() {
+void enterManual() {
   holdStill();
   phase = PH_MANUAL;
   phaseStartMs = millis();
+}
+
+// 起始位置不確定 (沒有電腦可以打 pos) 時按搖桿按鈕：不自動走，直接讓玩家自己開
+void skipHoming() {
+  enterManual();
+  out.printf("按鈕 → 跳過自動定位：用搖桿把鯨魚開到 LED%d (恆亮) 那裡，碰到就開始遊戲\n", HOME_REED + 1);
+  out.printf("  估算位置還是 (%.1f, %.1f)：推不動的方向是程式以為到邊界了，換個方向繞，或先經過任何一顆燈 (磁簧會修正位置)\n",
+             posX, posZ);
+}
+
+void homingFailed() {
+  enterManual();
   out.printf("! 找不到定位點 (磁簧 %d 一直沒觸發)：起始位置可能差太多，或磁簧 %d 沒接好。\n", HOME_REED + 1,
              HOME_REED + 1);
   out.printf("  用搖桿把鯨魚開到 LED%d (恆亮) 那裡，碰到就開始遊戲。或打 pos <x> <z> 輸入位置後 home 重新定位\n",
@@ -1182,8 +1200,9 @@ void setup() {
   }
   phase = PH_COUNTDOWN;
   phaseStartMs = now;
-  out.printf("假設鯨魚在 (%.1f, %.1f)。%lu 秒後自動走到定位點 (Enter 取消；位置不對先打 pos <x> <z>)\n", posX, posZ,
-             COUNTDOWN_MS / 1000);
+  out.printf("假設鯨魚在 (%.1f, %.1f)。%lu 秒後自動走到定位點 (Enter 取消；位置不對先打 pos <x> <z>；"
+             "按搖桿按鈕 = 不自動走，自己開到 LED%d)\n",
+             posX, posZ, COUNTDOWN_MS / 1000, HOME_REED + 1);
   printHelp();
   lastCtrlMs = lastStatusMs = millis();
 }
