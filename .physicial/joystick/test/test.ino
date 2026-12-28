@@ -237,19 +237,48 @@ void whyUnsafe(float x, float z, char *buf, size_t n) {
   }
 }
 
-// 從目前位置往 (ux,uz) 方向直線走，最多走幾 cm 還在安全區內
-float maxReach(float ux, float uz) {
-  float d = 0.0f;
-  while (d < 100.0f && isSafe(posX + ux * (d + 0.05f), posZ + uz * (d + 0.05f))) d += 0.05f;
-  return d;
-}
-
 // 從 (cx,cz) 走到 (nx,nz) 可不可以。
 // 已經在安全區外 (pos 輸入在外面、或量化讓最後一步多走了一點點) 時，只准走「離安全區更近」的方向。
 bool stepAllowed(float cx, float cz, float nx, float nz) {
   if (isSafe(nx, nz)) return true;
   if (!isSafe(cx, cz)) return violation(nx, nz) < violation(cx, cz);
   return false;
+}
+
+// 從 (x0,z0) 往 (ux,uz) 方向直線走，照 stepAllowed 的規則最多能走幾 cm (最多 maxD)。
+//   在安全區內：走到碰到邊界為止。
+//   在安全區外：只要離安全區越來越近就能走；進到安全區之後就不能再出去。
+// enterD 不是 nullptr 時，回傳走幾 cm 會進到安全區 (進不去 = -1；本來就在裡面 = 0)
+float reachAlong(float x0, float z0, float ux, float uz, float maxD, float *enterD) {
+  const float STEP = 0.05f;
+  float d = 0.0f, cx = x0, cz = z0;
+  float enter = isSafe(x0, z0) ? 0.0f : -1.0f;
+  while (d < maxD) {
+    float nd = min(d + STEP, maxD);
+    float nx = x0 + ux * nd, nz = z0 + uz * nd;
+    if (!stepAllowed(cx, cz, nx, nz)) break;
+    if (enter < 0.0f && isSafe(nx, nz)) enter = nd;
+    d = nd;
+    cx = nx;
+    cz = nz;
+  }
+  if (enterD) *enterD = enter;
+  return d;
+}
+
+// 印出往右 / 左 / 下 / 上最多能走多遠。不在安全區時，另外說走幾 cm 會進到安全區
+void printReach() {
+  static const float DIRS[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+  static const char *NAMES[4] = {"右", "左", "下", "上"};
+  bool safe = isSafe(posX, posZ);
+  out.print(safe ? "從目前位置直線最多能走：" : "不在安全區，只能往安全區裡面走。各方向最多能走：");
+  for (int i = 0; i < 4; i++) {
+    float enter = 0.0f;
+    float d = reachAlong(posX, posZ, DIRS[i][0], DIRS[i][1], 100.0f, &enter);
+    out.printf("%s%s %.1f", i ? "、" : "", NAMES[i], d);
+    if (!safe && enter > 0.0f) out.printf(" (走 %.1f 進安全區)", enter);
+  }
+  out.println(" cm");
 }
 
 // 被安全區擋住時，把方向往左右轉 15° … 75° 再試 (長度乘 cos)，鯨魚就會沿著邊界滑。
@@ -483,9 +512,8 @@ void printConfig() {
   float tL = 0, tR = 0;
   bool ok = tensions(posX, posZ, tL, tR);
   out.printf("位置 (%.1f, %.1f) cm、線長 左 %.1f 右 %.1f cm、張力 左 %.2f 右 %.2f%s\n", posX, posZ, lenL, lenR,
-             ok ? tL : 0.0f, ok ? tR : 0.0f, isSafe(posX, posZ) ? "" : "  ! 不在安全區，只能往中心移動");
-  out.printf("從目前位置直線最多能走：右 %.1f、左 %.1f、下 %.1f、上 %.1f cm\n", maxReach(1, 0), maxReach(-1, 0),
-             maxReach(0, 1), maxReach(0, -1));
+             ok ? tL : 0.0f, ok ? tR : 0.0f, isSafe(posX, posZ) ? "" : "  ! 不在安全區");
+  printReach();
 }
 
 void printJoyStatus(bool dry, float u, float v, const Plan &p) {
@@ -571,7 +599,9 @@ void tickLine() {
   if (!stepAllowed(posX, posZ, nx, nz)) {
     char why[112], msg[176];
     whyUnsafe(nx, nz, why, sizeof why);
-    snprintf(msg, sizeof msg, "! line 中途碰到安全區邊界 (%s)，停止", why);
+    snprintf(msg, sizeof msg,
+             isSafe(posX, posZ) ? "! line 中途碰到安全區邊界 (%s)，停止" : "! line 再走會離安全區更遠 (%s)，停止",
+             why);
     endLine(msg);
     return;
   }
@@ -624,7 +654,8 @@ void cmdPos(float x, float z) {
   if (!isSafe(posX, posZ)) {
     char why[112];
     whyUnsafe(posX, posZ, why, sizeof why);
-    out.printf("! 不在安全區 (%s)：只能往安全區裡面走\n", why);
+    out.printf("! 不在安全區 (%s)\n", why);
+    printReach();
   }
 }
 
@@ -638,18 +669,29 @@ void cmdJog(int i, float cm, float speed) {
     out.println("? 速度要大於 0");
     return;
   }
-  float nL = lenL + (i == 0 ? cm : 0.0f);
-  float nR = lenR + (i == 1 ? cm : 0.0f);
-  float x, z;
-  if (!forwardKin(nL, nR, x, z)) {
-    out.println("? 這樣 jog 完線長在幾何上做不到，換小一點或反方向");
-    return;
-  }
-  if (!isSafe(x, z)) {
-    char why[112];
-    whyUnsafe(x, z, why, sizeof why);
-    out.printf("? jog 完鯨魚會在 (%.1f, %.1f)，不在安全區：%s。換小一點或反方向\n", x, z, why);
-    return;
+  // 每 0.05 cm 線長檢查一次：和走的時候一樣用 stepAllowed (安全區外只准越走越近)
+  int n = (int)ceilf(fabsf(cm) / 0.05f);
+  float cx = posX, cz = posZ, x = posX, z = posZ;
+  for (int k = 1; k <= n; k++) {
+    float d = cm * k / n;
+    if (!forwardKin(lenL + (i == 0 ? d : 0.0f), lenR + (i == 1 ? d : 0.0f), x, z)) {
+      out.println("? 這樣 jog 完線長在幾何上做不到，換小一點或反方向");
+      return;
+    }
+    if (!stepAllowed(cx, cz, x, z)) {
+      char why[112];
+      if (isSafe(cx, cz)) {
+        whyUnsafe(x, z, why, sizeof why);
+        out.printf("? jog 到 %+.1f cm 時鯨魚在 (%.1f, %.1f)，離開安全區：%s。換小一點或反方向\n", d, x, z, why);
+      } else {
+        whyUnsafe(posX, posZ, why, sizeof why);
+        out.printf("? 目前不在安全區 (%s)，jog 只能讓鯨魚越來越靠近安全區；這樣 jog 到 %+.1f cm 時就沒有更靠近。"
+                   "換小一點或反方向\n", why, d);
+      }
+      return;
+    }
+    cx = x;
+    cz = z;
   }
   jogMotor = i;
   jogStartLen = i == 0 ? lenL : lenR;
@@ -708,17 +750,30 @@ void cmdLine(float dx, float dz, float speed) {
     out.println("? 速度要大於 0");
     return;
   }
+  float len = sqrtf(dx * dx + dz * dz);
+  if (len < 0.01f) {
+    out.println("? line 的距離太短");
+    return;
+  }
   float tx = posX + dx, tz = posZ + dz;
-  for (int k = 1; k <= 20; k++) {
-    float x = posX + dx * k / 20.0f, z = posZ + dz * k / 20.0f;
-    if (!isSafe(x, z)) {
-      char why[112];
+  float ux = dx / len, uz = dz / len;
+  float enter = 0.0f;
+  float reach = reachAlong(posX, posZ, ux, uz, len, &enter);
+  if (reach < len) {
+    char why[112];
+    if (enter >= 0.0f) {
+      // 本來在裡面、或走進去了，再走會出來。說是哪一點、為什麼
+      float d = min(reach + 0.05f, len);
+      float x = posX + ux * d, z = posZ + uz * d;
       whyUnsafe(x, z, why, sizeof why);
-      float len = sqrtf(dx * dx + dz * dz);
-      out.printf("? 走到 (%.1f, %.1f) 會離開安全區：%s。這個方向最多走 %.1f cm\n", x, z, why,
-                 maxReach(dx / len, dz / len));
-      return;
+      out.printf("? 走到 (%.1f, %.1f) 會離開安全區：%s。這個方向最多走 %.1f cm\n", x, z, why, reach);
+    } else {
+      whyUnsafe(posX, posZ, why, sizeof why);
+      out.printf("? 目前不在安全區 (%s)，只能往更靠近安全區的方向走。這個方向走 %.1f cm 之後就沒有更靠近\n", why,
+                 reach);
+      printReach();
     }
+    return;
   }
   lineTX = tx;
   lineTZ = tz;
