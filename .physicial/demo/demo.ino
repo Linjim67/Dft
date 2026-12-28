@@ -7,11 +7,11 @@
 //      前 2 秒在校正搖桿：不要碰搖桿。
 //      插電前鯨魚要停在 START (22, 54) = LED5 的位置：程式不定位，直接相信這個位置。
 //   2. 遊戲：同時亮 2 個點，用搖桿開鯨魚。
-//   3. 按搖桿按鈕 → 離鯨魚最近的亮點馬上熄滅 (被吃掉，+1 分)
+//   3. 按搖桿按鈕 → 離鯨魚最近的亮點馬上熄滅 (被吃掉)
 //      → SECOND_DELAY_MS (1 秒) 後另一個點開始閃：每秒 BLINKS_PER_SEC (3) 下，閃 VANISH_MS (3 秒) 後熄滅；
-//        閃的時候再按一次按鈕 → 馬上熄滅 (不加分)。
+//        閃的時候再按一次按鈕 → 馬上熄滅。
 //      還有點在閃的時候不亮新的點；場上沒有點了就馬上亮新的。其他情況熄滅的點 NEXT_POINT_MS (2 秒) 後換新的。
-//      分數印在序列埠。
+//      demo 沒有計分。
 //   不用磁簧 (接線還沒對好)：點只會因為按鈕消失，位置全靠航位推算 (和 game.ino 一樣的算法)。
 //
 // 參數：讀搖桿測試 (joystick/test) save 的參數；馬達間距一律用 37 cm。沒存過就用 DEFAULT_CONFIG。
@@ -190,7 +190,6 @@ float velX = 0.0f, velZ = 0.0f;               // 估算位置的移動速度 (cm
 unsigned long lastIntegrateMs = 0;
 
 Point pts[NUM_POINTS];
-int score = 0;
 bool ledOut[NUM];   // 目前送出的 LED 狀態
 
 int joyCenterU = 2048, joyCenterV = 2048;
@@ -602,7 +601,7 @@ void pressButton(const char *how) {
   bool dismissed = false;   // 有點在閃：這次按鈕讓它馬上熄滅
   for (int p = 0; p < NUM_POINTS; p++) {
     if (pts[p].st != PT_VANISH) continue;
-    out.printf("%s → LED%d 提早熄滅 (不加分)\n", how, pts[p].led + 1);
+    out.printf("%s → LED%d 提早熄滅\n", how, pts[p].led + 1);
     putOut(pts[p], now);
     dismissed = true;
   }
@@ -621,8 +620,7 @@ void pressButton(const char *how) {
     out.printf("%s：現在沒有亮著的點\n", how);
     return;
   }
-  score++;
-  out.printf("%s → 吃掉 LED%d (離鯨魚 %.1f cm)。分數 %d\n", how, pts[best].led + 1, bestD, score);
+  out.printf("%s → 吃掉 LED%d (離鯨魚 %.1f cm)\n", how, pts[best].led + 1, bestD);
   putOut(pts[best], now);
   for (int p = 0; p < NUM_POINTS; p++) {
     if (pts[p].st != PT_LIT) continue;
@@ -701,14 +699,16 @@ void printStatus() {
   bool ok = tensions(posX, posZ, tL, tR);
   out.printf("位置 (%.1f, %.1f)、張力 左 %.2f 右 %.2f%s、脈寬 左 %.0f 右 %.0f us\n", posX, posZ, ok ? tL : 0.0f,
              ok ? tR : 0.0f, isSafe(posX, posZ) ? "" : " (不在安全區)", lastUs[0], lastUs[1]);
-  out.printf("分數 %d", score);
+  out.print("點：");
   unsigned long now = millis();
   for (int p = 0; p < NUM_POINTS && phase != PH_INTRO; p++) {
     const Point &pt = pts[p];
-    if (pt.st == PT_LIT) out.printf("、LED%d 亮 (%.0f 秒)", pt.led + 1, (now - pt.t) / 1000.0f);
-    if (pt.st == PT_DOOMED) out.printf("、LED%d 亮 (快要閃了)", pt.led + 1);
-    if (pt.st == PT_VANISH) out.printf("、LED%d 閃", pt.led + 1);
-    if (pt.st == PT_WAIT) out.print("、等新的點");
+    if (p) out.print("、");
+    if (pt.st == PT_EMPTY) out.print("(還沒亮)");
+    if (pt.st == PT_LIT) out.printf("LED%d 亮 (%.0f 秒)", pt.led + 1, (now - pt.t) / 1000.0f);
+    if (pt.st == PT_DOOMED) out.printf("LED%d 亮 (快要閃了)", pt.led + 1);
+    if (pt.st == PT_VANISH) out.printf("LED%d 閃", pt.led + 1);
+    if (pt.st == PT_WAIT) out.print("等新的點");
   }
   out.println();
 }
@@ -866,6 +866,6 @@ void loop() {
 
   if (phase == PH_PLAY && moving() && now - lastStatusMs >= 2000) {
     lastStatusMs = now;
-    out.printf("  位置 (%.1f, %.1f)  分數 %d\n", posX, posZ, score);
+    out.printf("  位置 (%.1f, %.1f)\n", posX, posZ);
   }
 }
