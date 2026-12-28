@@ -1,4 +1,4 @@
-// 鯨魚遊戲 Demo：開機位置已知 (22, 54)，搖桿開鯨魚，按按鈕讓點閃爍消失  —  ESP32-S3 DevKitC (非 XIAO)
+// 鯨魚遊戲 Demo：開機位置已知 (22, 54)，搖桿開鯨魚，按按鈕吃掉點  —  ESP32-S3 DevKitC (非 XIAO)
 //
 // 座標 (cm)：左馬達 (0,0)、右馬達 (37,0)，x 往右、z 往下為正。鯨魚位置 = 兩個綁點的中點。
 //
@@ -7,8 +7,10 @@
 //      前 2 秒在校正搖桿：不要碰搖桿。
 //      插電前鯨魚要停在 START (22, 54) = LED5 的位置：程式不定位，直接相信這個位置。
 //   2. 遊戲：同時亮 2 個點，用搖桿開鯨魚。
-//   3. 按搖桿按鈕 → 離鯨魚最近的亮點開始閃，VANISH_MS (5 秒) 後熄滅 → 再過 NEXT_POINT_MS (2 秒) 亮一個新的點。
-//      按了幾次 (分數) 印在序列埠。
+//   3. 按搖桿按鈕 → 離鯨魚最近的亮點馬上熄滅 (被吃掉，+1 分)
+//      → SECOND_DELAY_MS (1 秒) 後另一個點開始閃，閃 BLINK_TIMES (3) 下、VANISH_MS (1 秒) 內熄滅。
+//      熄滅的點 NEXT_POINT_MS (2 秒) 後換新的點；場上已經沒有點的話不用等，馬上亮新的。
+//      分數印在序列埠。
 //   不用磁簧 (接線還沒對好)：點只會因為按鈕消失，位置全靠航位推算 (和 game.ino 一樣的算法)。
 //
 // 參數：讀搖桿測試 (joystick/test) save 的參數；馬達間距一律用 37 cm。沒存過就用 DEFAULT_CONFIG。
@@ -63,13 +65,19 @@ enum Phase {
   PH_HOLD     // Enter：馬達停住，燈照常
 };
 
-enum PointState { PT_EMPTY, PT_LIT, PT_VANISH, PT_WAIT };
+enum PointState {
+  PT_EMPTY,
+  PT_LIT,      // 亮著
+  PT_DOOMED,   // 亮著，t 時開始閃 (按鈕吃掉另一個點之後)
+  PT_VANISH,   // 閃爍中，VANISH_MS 後熄滅
+  PT_WAIT      // 熄滅了，t 時亮新的點 (場上沒有點就馬上亮)
+};
 
 struct Point {
   PointState st;
   int led;            // 亮 / 閃的那顆 (-1 = 沒有)
   int lastLed;        // 上一顆 (挑下一顆時避開)
-  unsigned long t;    // LIT：亮起的時間；VANISH：開始閃的時間；WAIT：什麼時候亮下一顆
+  unsigned long t;    // LIT：亮起的時間；DOOMED：什麼時候開始閃；VANISH：開始閃的時間；WAIT：什麼時候亮下一顆
 };
 
 // ==========================================
@@ -104,9 +112,11 @@ const float START_Z_CM = 54.0f;
 // ==========================================
 const unsigned long INTRO_MS = 5000;         // 插電後燈全亮多久才開始遊戲 (從插電算)
 const int NUM_POINTS = 2;                    // 同時亮幾個點
-const unsigned long VANISH_MS = 5000;        // 按按鈕後，點閃多久才熄滅
-const unsigned long BLINK_HALF_MS = 250;     // 閃爍：滅 250 ms、亮 250 ms
-const unsigned long NEXT_POINT_MS = 2000;    // 熄滅後隔多久亮新的點
+const unsigned long SECOND_DELAY_MS = 1000;  // 按按鈕吃掉一個點後，隔多久另一個點開始閃
+const unsigned long VANISH_MS = 1000;        // 閃多久就熄滅
+const int BLINK_TIMES = 3;                   // 這段時間內閃幾下 (每下 = 滅 + 亮)
+const unsigned long BLINK_HALF_MS = VANISH_MS / (2 * BLINK_TIMES);
+const unsigned long NEXT_POINT_MS = 2000;    // 熄滅後隔多久亮新的點 (場上沒有點就不等)
 const float PICK_MIN_DIST_CM = 3.0f;         // 新的點不要亮在鯨魚旁邊
 const float REACH_RADIUS_CM = 1.0f;          // 開到燈周圍這麼近就算到了 (只用來判斷哪些燈碰得到)
 
@@ -519,24 +529,33 @@ void serviceButton() {
 // ==========================================
 // 10. 點與燈
 // ==========================================
+bool onField(const Point &pt) { return pt.st == PT_LIT || pt.st == PT_DOOMED || pt.st == PT_VANISH; }
+
 // 另一個點正在用 (亮著或閃著) 的燈
 bool ledInUse(int i, int self) {
   for (int p = 0; p < NUM_POINTS; p++) {
-    if (p == self) continue;
-    if ((pts[p].st == PT_LIT || pts[p].st == PT_VANISH) && pts[p].led == i) return true;
+    if (p != self && onField(pts[p]) && pts[p].led == i) return true;
   }
   return false;
 }
 
-// 挑新的點：能用、碰得到、沒有別的點在用、不是剛消失那顆、不在鯨魚旁邊 (都不行就放寬後兩個條件)
-int pickLed(int self, int avoid) {
+// 剛消失的燈 (任何一個點的上一顆)：兩個點一起換新的時候，不要馬上又亮在剛熄掉的地方
+bool justGone(int i) {
+  for (int p = 0; p < NUM_POINTS; p++) {
+    if (pts[p].lastLed == i) return true;
+  }
+  return false;
+}
+
+// 挑新的點：能用、碰得到、沒有別的點在用、不是剛消失的、不在鯨魚旁邊 (都不行就放寬後兩個條件)
+int pickLed(int self) {
   int cand[NUM];
   int n = 0;
   for (int pass = 0; pass < 3 && n == 0; pass++) {
     for (int i = 0; i < NUM; i++) {
       if (!LED_USABLE[i] || !ledReachable[i] || ledInUse(i, self)) continue;
       if (pass < 2 && distTo(i) < PICK_MIN_DIST_CM) continue;
-      if (pass < 1 && i == avoid) continue;
+      if (pass < 1 && justGone(i)) continue;
       cand[n++] = i;
     }
   }
@@ -545,7 +564,7 @@ int pickLed(int self, int avoid) {
 
 void lightPoint(int p, unsigned long now) {
   Point &pt = pts[p];
-  int led = pickLed(p, pt.lastLed);
+  int led = pickLed(p);
   if (led < 0) {   // 沒有能亮的燈：等一下再試
     pt.st = PT_WAIT;
     pt.t = now + NEXT_POINT_MS;
@@ -557,16 +576,23 @@ void lightPoint(int p, unsigned long now) {
   out.printf("→ LED%d 亮 (%.1f, %.1f)\n", led + 1, POS_X[led], POS_Z[led]);
 }
 
+// 熄滅：NEXT_POINT_MS 後換新的點 (場上沒有點的話 servicePoints 會馬上亮)
+void putOut(Point &pt, unsigned long now) {
+  pt.lastLed = pt.led;
+  pt.led = -1;
+  pt.st = PT_WAIT;
+  pt.t = now + NEXT_POINT_MS;
+}
+
 void startGame() {
   phase = PH_PLAY;
   unsigned long now = millis();
-  out.printf("遊戲開始！鯨魚在 (%.1f, %.1f)。按按鈕 = 離鯨魚最近的點閃 %lu 秒後消失\n", posX, posZ,
-             VANISH_MS / 1000);
+  out.printf("遊戲開始！鯨魚在 (%.1f, %.1f)。按按鈕 = 吃掉離鯨魚最近的點\n", posX, posZ);
   for (int p = 0; p < NUM_POINTS; p++) pts[p] = Point{PT_EMPTY, -1, -1, 0};
   for (int p = 0; p < NUM_POINTS; p++) lightPoint(p, now);
 }
 
-// 按鈕 (或序列埠 b)：離鯨魚最近的亮點開始閃
+// 按鈕 (或序列埠 b)：離鯨魚最近的亮點馬上熄滅，SECOND_DELAY_MS 後其他亮著的點開始閃
 void pressButton(const char *how) {
   if (phase == PH_INTRO) {
     out.printf("%s：還在開場，%lu 秒後才開始\n", how, (INTRO_MS - min(millis(), INTRO_MS) + 999) / 1000);
@@ -575,7 +601,7 @@ void pressButton(const char *how) {
   int best = -1;
   float bestD = 1e9f;
   for (int p = 0; p < NUM_POINTS; p++) {
-    if (pts[p].st != PT_LIT) continue;
+    if (pts[p].st != PT_LIT && pts[p].st != PT_DOOMED) continue;   // 閃爍中的不算
     float d = distTo(pts[p].led);
     if (d < bestD) {
       bestD = d;
@@ -586,27 +612,36 @@ void pressButton(const char *how) {
     out.printf("%s：現在沒有亮著的點\n", how);
     return;
   }
-  Point &pt = pts[best];
-  pt.st = PT_VANISH;
-  pt.t = millis();
+  unsigned long now = millis();
   score++;
-  out.printf("%s → LED%d 開始閃，%lu 秒後消失 (離鯨魚 %.1f cm)。分數 %d\n", how, pt.led + 1, VANISH_MS / 1000, bestD,
-             score);
+  out.printf("%s → 吃掉 LED%d (離鯨魚 %.1f cm)。分數 %d\n", how, pts[best].led + 1, bestD, score);
+  putOut(pts[best], now);
+  for (int p = 0; p < NUM_POINTS; p++) {
+    if (pts[p].st != PT_LIT) continue;
+    pts[p].st = PT_DOOMED;
+    pts[p].t = now + SECOND_DELAY_MS;
+    out.printf("  LED%d %lu 秒後開始閃\n", pts[p].led + 1, SECOND_DELAY_MS / 1000);
+  }
 }
 
 void servicePoints(unsigned long now) {
   if (phase == PH_INTRO) return;
   for (int p = 0; p < NUM_POINTS; p++) {
     Point &pt = pts[p];
-    if (pt.st == PT_VANISH && now - pt.t >= VANISH_MS) {
-      out.printf("LED%d 消失，%lu 秒後亮新的點\n", pt.led + 1, NEXT_POINT_MS / 1000);
-      pt.lastLed = pt.led;
-      pt.led = -1;
-      pt.st = PT_WAIT;
-      pt.t = now + NEXT_POINT_MS;
-    } else if (pt.st == PT_WAIT && (long)(now - pt.t) >= 0) {
-      lightPoint(p, now);
+    if (pt.st == PT_DOOMED && (long)(now - pt.t) >= 0) {
+      pt.st = PT_VANISH;
+      pt.t = now;
+    } else if (pt.st == PT_VANISH && now - pt.t >= VANISH_MS) {
+      out.printf("LED%d 閃完熄滅\n", pt.led + 1);
+      putOut(pt, now);
     }
+  }
+  bool empty = true;
+  for (int p = 0; p < NUM_POINTS; p++) empty = empty && !onField(pts[p]);
+  for (int p = 0; p < NUM_POINTS; p++) {
+    Point &pt = pts[p];
+    bool due = pt.st == PT_EMPTY || (pt.st == PT_WAIT && (long)(now - pt.t) >= 0);
+    if ((pt.st == PT_WAIT || pt.st == PT_EMPTY) && (due || empty)) lightPoint(p, now);   // 場上沒有點 = 不用等
   }
 }
 
@@ -615,8 +650,8 @@ bool ledWanted(int i, unsigned long now) {
   for (int p = 0; p < NUM_POINTS; p++) {
     const Point &pt = pts[p];
     if (pt.led != i) continue;
-    if (pt.st == PT_LIT) return true;
-    if (pt.st == PT_VANISH) return ((now - pt.t) / BLINK_HALF_MS) % 2 == 1;   // 先滅再亮：一按就看得出來
+    if (pt.st == PT_LIT || pt.st == PT_DOOMED) return true;
+    if (pt.st == PT_VANISH) return ((now - pt.t) / BLINK_HALF_MS) % 2 == 1;   // 先滅再亮：一開始閃就看得出來
   }
   return false;
 }
@@ -659,6 +694,7 @@ void printStatus() {
   for (int p = 0; p < NUM_POINTS && phase != PH_INTRO; p++) {
     const Point &pt = pts[p];
     if (pt.st == PT_LIT) out.printf("、LED%d 亮 (%.0f 秒)", pt.led + 1, (now - pt.t) / 1000.0f);
+    if (pt.st == PT_DOOMED) out.printf("、LED%d 亮 (快要閃了)", pt.led + 1);
     if (pt.st == PT_VANISH) out.printf("、LED%d 閃", pt.led + 1);
     if (pt.st == PT_WAIT) out.print("、等新的點");
   }
